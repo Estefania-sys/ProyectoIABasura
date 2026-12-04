@@ -1,92 +1,755 @@
-"""Un punto de partida: entrena un modelo sencillo con `fotos/` y lo guarda en `modelo/modelo.onnx`.
+"""¿A qué contenedor va esto? Entrena el modelo con `fotos/` y lo guarda en `modelo/modelo.onnx`.
 
-Mira solo los colores de la foto en una rejilla de 8 x 8 y aprende con regresión logística. Acierta poco: está
-para que veas el recorrido entero funcionando. Lo que cambies o pongas en su lugar (otra forma de mirar la
-foto, otro algoritmo, una red neuronal tuya, aumentos de datos...) es tu trabajo, y tu IA te puede ayudar. Lo
-entrenas tú, desde cero y con tus fotos: nada de redes ni pesos entrenados por otros. Lo único fijo es lo que pide `contenedor.py`: un ONNX con la foto preparada de entrada y cinco números
-de salida, uno por contenedor, en el orden de CONTENEDORES.
+La foto se mira con un grafo de ONNX: rejillas de color a varias escalas (AveragePool), cromaticidad
+r/(r+g+b) y g/(r+g+b), saturación y brillo (para aguantar «otra luz»), energía de bordes con Sobel y
+brillos (el plástico y el metal reflejan; el papel y el cartón no, y muchas veces son del mismo color).
+Ese MISMO grafo es el principio del modelo final: las características de entrenamiento salen de ejecutarlo
+con onnxruntime, así que entrenar y clasificar calculan exactamente lo mismo, sin sorpresas.
+
+Encima del grafo va una cabeza pequeña y cinco salidas en el orden de CONTENEDORES; los contenedores que
+no usas quedan hundidos con -1e4, como pide el trabajo.
+
+Se comparan siete algoritmos sobre la misma partición (entrena con `fotos/` más copias retocadas, mide con
+`validacion/`, que el modelo no ve): perceptrón, regresión logística, árbol, bosque, gradient boosting, un
+MLP pequeño y kNN. Gana el que más acierta en `validacion/` y se exporta ese. Al final comprueba que el
+ONNX dice lo mismo que scikit-learn, que `contenedor.py` acepta el fichero y cuánto tarda por foto.
+
+Todo se entrena desde cero y con tus fotos: no hay rutas de nadie escritas aquí.
 
     uv run entrenar.py
 """
 
+from __future__ import annotations
+
+import sys
+import time
+import warnings
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import onnx
+import onnxruntime
 from onnx import TensorProto, helper, numpy_helper
-from sklearn.linear_model import LogisticRegression
+from PIL import Image, ImageFilter, ImageOps
+from sklearn.base import clone
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.linear_model import LogisticRegression, Perceptron
+from sklearn.model_selection import StratifiedKFold
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.neural_network import MLPClassifier
+from sklearn.tree import DecisionTreeClassifier
 
-from contenedor import CONTENEDORES, LADO, fotos_de, leer_trabajo, preparar
+from contenedor import CONTENEDORES, LADO, Modelo, TrabajoMalEscrito, fotos_de, leer_trabajo, preparar
 
 AQUI = Path(__file__).parent
-REJILLA = 8  # la foto se mira como 8 x 8 cuadros de color
-CUADRO = LADO // REJILLA
+SEMILLA = 7
+AUMENTOS = 4  # copias retocadas por foto de entrenamiento
+OPSET = 17
+REJILLAS = (("8", 28), ("4", 56), ("2", 112))  # 8x8, 4x4 y 2x2 cuadros de 224 / lado
+SUAVE = 1e-3
+
+warnings.filterwarnings("ignore", category=ConvergenceWarning)
 
 
-def mirar(x: np.ndarray) -> np.ndarray:
-    """El color medio de cada cuadro: lo mismo que hace el AveragePool del modelo."""
-    n = x.shape[0]
-    return x.reshape(n, 3, REJILLA, CUADRO, REJILLA, CUADRO).mean(axis=(3, 5)).reshape(n, -1)
+# --------------------------------------------------------------------------------------------------
+# El grafo de características: lo usan el entrenamiento y el modelo final, byte a byte el mismo.
+# --------------------------------------------------------------------------------------------------
 
 
-def leer_fotos(carpeta: Path, contenedores: tuple[str, ...]) -> tuple[np.ndarray, np.ndarray]:
-    x, y = [], []
-    for c in contenedores:
-        for foto in fotos_de(carpeta / c):
-            x.append(preparar(foto)[0])
-            y.append(CONTENEDORES.index(c))
-    if not x:
-        raise SystemExit(f"No hay fotos en {carpeta.name}/<contenedor>/")
-    return np.stack(x), np.array(y)
+def rasgos_del_grafo() -> tuple[list[onnx.NodeProto], list[onnx.TensorProto]]:
+    """De `foto` (n, 3, 224, 224) a `rasgos` (n, 517): color, cromaticidad, brillo, bordes y brillos."""
+    nodos: list[onnx.NodeProto] = []
+    iniciales: list[onnx.TensorProto] = []
 
+    def paso(op: str, entradas: list[str], salidas: list[str], **atributos) -> None:
+        nodos.append(helper.make_node(op, entradas, salidas, **atributos))
 
-def a_onnx(media: np.ndarray, desviacion: np.ndarray, pesos: np.ndarray, sesgos: np.ndarray) -> onnx.ModelProto:
-    """Escribe el modelo como una cadena de operaciones de ONNX: mirar, normalizar y puntuar."""
-    numeros = [
-        numpy_helper.from_array(media.astype(np.float32), "media"),
-        numpy_helper.from_array(desviacion.astype(np.float32), "desviacion"),
-        numpy_helper.from_array(pesos.astype(np.float32), "pesos"),
-        numpy_helper.from_array(sesgos.astype(np.float32), "sesgos"),
+    def real(nombre: str, valores) -> str:
+        iniciales.append(numpy_helper.from_array(np.asarray(valores, np.float32), nombre))
+        return nombre
+
+    def entero(nombre: str, valores) -> str:
+        iniciales.append(numpy_helper.from_array(np.asarray(valores, np.int64), nombre))
+        return nombre
+
+    # 1) Color medio de cada cuadro en tres rejillas y en la foto entera.
+    for etiqueta, lado in REJILLAS:
+        paso("AveragePool", ["foto"], [f"rejilla{etiqueta}"], kernel_shape=[lado, lado], strides=[lado, lado])
+        paso("Flatten", [f"rejilla{etiqueta}"], [f"color{etiqueta}"])
+    paso("ReduceMean", ["foto"], ["rejilla1"], axes=[2, 3], keepdims=1)
+    paso("Flatten", ["rejilla1"], ["color1"])
+    paso("Concat", ["color8", "color4", "color2", "color1"], ["color"], axis=1)
+
+    # 2) Cromaticidad, saturación y brillo: quitan de en medio buena parte del efecto de la luz.
+    uno = entero("uno", [1, 1, 1])
+    pizca4 = real("pizca4", np.full((1, 1, 1, 1), SUAVE, np.float32))
+    pizca1 = real("pizca1", np.full((1, 1), SUAVE, np.float32))
+    tres4 = real("tres4", np.full((1, 1, 1, 1), 3.0, np.float32))
+    tres1 = real("tres1", np.full((1, 1), 3.0, np.float32))
+
+    paso("Split", ["rejilla4", uno], ["rojo4", "verde4", "azul4"], axis=1)
+    paso("Add", ["rojo4", "verde4"], ["rg4"])
+    paso("Add", ["rg4", "azul4"], ["suma4"])
+    paso("Add", ["suma4", pizca4], ["suma4_mas"])
+    paso("Div", ["rojo4", "suma4_mas"], ["rojo_parte4"])
+    paso("Div", ["verde4", "suma4_mas"], ["verde_parte4"])
+    paso("Max", ["rojo4", "verde4", "azul4"], ["maximo4"])
+    paso("Min", ["rojo4", "verde4", "azul4"], ["minimo4"])
+    paso("Sub", ["maximo4", "minimo4"], ["rango4"])
+    paso("Add", ["maximo4", pizca4], ["maximo4_mas"])
+    paso("Div", ["rango4", "maximo4_mas"], ["saturacion4"])
+    paso("Div", ["suma4", tres4], ["brillo4"])
+    for nombre in ("rojo_parte4", "verde_parte4", "saturacion4", "brillo4"):
+        paso("Flatten", [nombre], [f"{nombre}_f"])
+
+    paso("Split", ["color1", uno], ["rojo1", "verde1", "azul1"], axis=1)
+    paso("Add", ["rojo1", "verde1"], ["rg1"])
+    paso("Add", ["rg1", "azul1"], ["suma1"])
+    paso("Add", ["suma1", pizca1], ["suma1_mas"])
+    paso("Div", ["rojo1", "suma1_mas"], ["rojo_parte1"])
+    paso("Div", ["verde1", "suma1_mas"], ["verde_parte1"])
+    paso("Max", ["rojo1", "verde1", "azul1"], ["maximo1"])
+    paso("Min", ["rojo1", "verde1", "azul1"], ["minimo1"])
+    paso("Sub", ["maximo1", "minimo1"], ["rango1"])
+    paso("Add", ["maximo1", pizca1], ["maximo1_mas"])
+    paso("Div", ["rango1", "maximo1_mas"], ["saturacion1"])
+    paso("Div", ["suma1", tres1], ["brillo1"])
+
+    # 3) Energía de bordes (Sobel) por cuadro y en toda la foto: separa el residuo de un fondo liso.
+    gris = np.array([0.299, 0.587, 0.114], np.float32).reshape(1, 3, 1, 1)
+    paso("Mul", ["foto", real("peso_gris", gris)], ["foto_gris"])
+    paso("ReduceMean", ["foto_gris"], ["gris"], axes=[1], keepdims=1)
+    sobel = np.zeros((2, 1, 3, 3), np.float32)
+    sobel[0, 0] = [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]
+    sobel[1, 0] = [[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]]
+    paso("Conv", ["gris", real("sobel", sobel)], ["bordes"], pads=[1, 1, 1, 1], strides=[1, 1])
+    paso("Abs", ["bordes"], ["bordes_claros"])
+    paso("AveragePool", ["bordes_claros"], ["bordes_rejilla"], kernel_shape=[28, 28], strides=[28, 28])
+    paso("Flatten", ["bordes_rejilla"], ["bordes8"])
+    paso("ReduceMean", ["bordes_claros"], ["borde_medio"], axes=[1, 2, 3], keepdims=1)
+    paso("Flatten", ["borde_medio"], ["borde1"])
+
+    # 4) Brillos: el plástico y el metal devuelven reflejos casi blancos; el papel y el cartón, no. Separa
+    #    envases (amarillo) de papel y cartón (azul), que muchas veces son del mismo color.
+    paso("Sub", ["gris", real("casi_blanco", np.full((1, 1, 1, 1), 0.80, np.float32))], ["resto_de_brillo"])
+    paso("Relu", ["resto_de_brillo"], ["brillos"])
+    paso("AveragePool", ["brillos"], ["brillos_rejilla"], kernel_shape=[28, 28], strides=[28, 28])
+    paso("Flatten", ["brillos_rejilla"], ["brillos8"])
+    paso("ReduceMean", ["brillos"], ["brillos_medio"], axes=[1, 2, 3], keepdims=1)
+    paso("Flatten", ["brillos_medio"], ["brillo_punta"])
+
+    partes = [
+        "color", "rojo_parte4_f", "verde_parte4_f", "saturacion4_f", "brillo4_f",
+        "rojo_parte1", "verde_parte1", "saturacion1", "brillo1", "bordes8", "borde1",
+        "brillos8", "brillo_punta",
     ]
-    pasos = [
-        helper.make_node("AveragePool", ["foto"], ["cuadros"], kernel_shape=[CUADRO, CUADRO], strides=[CUADRO, CUADRO]),
-        helper.make_node("Flatten", ["cuadros"], ["colores"]),
-        helper.make_node("Sub", ["colores", "media"], ["centrados"]),
-        helper.make_node("Div", ["centrados", "desviacion"], ["normalizados"]),
-        helper.make_node("Gemm", ["normalizados", "pesos", "sesgos"], ["puntuaciones"], transB=1),
-    ]
+    paso("Concat", partes, ["rasgos"], axis=1)
+    return nodos, iniciales
+
+
+def modelo_de_rasgos() -> onnx.ModelProto:
+    """El grafo de características solo, para sacarlas con onnxruntime durante el entrenamiento."""
+    nodos, iniciales = rasgos_del_grafo()
     grafo = helper.make_graph(
-        pasos,
-        "a-que-contenedor-va-esto",
+        nodos,
+        "rasgos",
         [helper.make_tensor_value_info("foto", TensorProto.FLOAT, ["n", 3, LADO, LADO])],
-        [helper.make_tensor_value_info("puntuaciones", TensorProto.FLOAT, ["n", len(CONTENEDORES)])],
-        numeros,
+        [helper.make_tensor_value_info("rasgos", TensorProto.FLOAT, ["n", "r"])],
+        iniciales,
     )
-    modelo = helper.make_model(grafo, opset_imports=[helper.make_opsetid("", 17)])
+    modelo = helper.make_model(grafo, opset_imports=[helper.make_opsetid("", OPSET)])
     modelo.ir_version = 8
     onnx.checker.check_model(modelo)
     return modelo
 
 
-def entrenar(raiz: Path) -> Path:
-    trabajo = leer_trabajo(raiz / "trabajo.toml")
-    x, y = leer_fotos(raiz / "fotos", trabajo.contenedores)
-    colores = mirar(x)
-    media, desviacion = colores.mean(axis=0), colores.std(axis=0) + 1e-6
-    regresion = LogisticRegression(max_iter=2000, C=1.0).fit((colores - media) / desviacion, y)
-    # Cinco salidas siempre: los contenedores que no reconoces se quedan sin puntos.
-    pesos = np.zeros((len(CONTENEDORES), colores.shape[1]))
-    sesgos = np.full(len(CONTENEDORES), -1e4)
-    for fila, clase in enumerate(regresion.classes_):
-        pesos[clase] = regresion.coef_[fila] if len(regresion.classes_) > 2 else (fila * 2 - 1) * regresion.coef_[0]
-        sesgos[clase] = regresion.intercept_[fila] if len(regresion.classes_) > 2 else (fila * 2 - 1) * regresion.intercept_[0]
-    destino = raiz / "modelo" / "modelo.onnx"
+def sesion_de(modelo: onnx.ModelProto) -> onnxruntime.InferenceSession:
+    opciones = onnxruntime.SessionOptions()
+    opciones.intra_op_num_threads = 2
+    return onnxruntime.InferenceSession(
+        modelo.SerializeToString(), sess_options=opciones, providers=["CPUExecutionProvider"]
+    )
+
+
+def rasgos_de(sesion: onnxruntime.InferenceSession, fotos: np.ndarray, lote: int = 16) -> np.ndarray:
+    """Ejecuta el grafo de características sobre las fotos ya preparadas: (n, 3, 224, 224) → (n, r)."""
+    entrada = sesion.get_inputs()[0].name
+    trozos = [sesion.run(None, {entrada: fotos[i:i + lote]})[0] for i in range(0, len(fotos), lote)]
+    return np.concatenate(trozos, axis=0).astype(np.float32)
+
+
+# --------------------------------------------------------------------------------------------------
+# Aumentos: otras distancias, otros encuadres y otra luz, que es lo que cambia entre tus fotos.
+# --------------------------------------------------------------------------------------------------
+
+
+def aumentar(foto: np.ndarray, azar: np.random.Generator) -> np.ndarray:
+    """Una copia retocada de la foto: recorte con zoom, algo de giro y espejo, y otra luz."""
+    pixeles = np.clip(np.transpose(foto, (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
+    imagen = Image.fromarray(pixeles)
+
+    lado = int(round(LADO * float(azar.uniform(0.72, 1.0))))
+    arriba = int(azar.integers(0, LADO - lado + 1))
+    izquierda = int(azar.integers(0, LADO - lado + 1))
+    imagen = imagen.crop((izquierda, arriba, izquierda + lado, arriba + lado))
+    imagen = imagen.resize((LADO, LADO), Image.BILINEAR)
+    if azar.random() < 0.6:
+        relleno = tuple(int(v) for v in np.asarray(imagen).reshape(-1, 3).mean(axis=0))
+        imagen = imagen.rotate(float(azar.uniform(-12.0, 12.0)), resample=Image.BILINEAR, fillcolor=relleno)
+    if azar.random() < 0.5:
+        imagen = ImageOps.mirror(imagen)
+
+    copia = np.asarray(imagen, np.float32) / 255.0
+    copia = copia ** float(azar.uniform(0.75, 1.35))  # luz de ventana o lámpara
+    copia = copia * float(azar.uniform(0.80, 1.20))  # más claro o más oscuro
+    copia = copia * azar.uniform(0.94, 1.06, size=(1, 1, 3)).astype(np.float32)  # luz cálida o fría
+    copia = copia + azar.normal(0.0, float(azar.uniform(0.0, 0.02)), size=copia.shape).astype(np.float32)
+    copia = np.clip(copia, 0.0, 1.0)
+    if azar.random() < 0.25:  # foto movida o con poca luz
+        radio = float(azar.uniform(0.4, 1.2))
+        suave = Image.fromarray((copia * 255.0).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radio))
+        copia = np.asarray(suave, np.float32) / 255.0
+    return np.transpose(copia, (2, 0, 1)).astype(np.float32)
+
+
+# --------------------------------------------------------------------------------------------------
+# Cabezas: cada algoritmo, escrito con operaciones de ONNX (sin Loop, sin If, sin Sequence).
+# --------------------------------------------------------------------------------------------------
+
+
+def _arbol_a_onnx(arbol, z: str, prefijo: str, hoja) -> tuple[list[onnx.NodeProto], list[onnx.TensorProto], str]:
+    """Un árbol como una cadena de `Where`: cada nodo elige entre sus dos hijos con `Less`."""
+    nodos: list[onnx.NodeProto] = []
+    iniciales: list[onnx.TensorProto] = []
+    columnas: dict[int, str] = {}
+
+    def visitar(i: int) -> str:
+        izquierda = int(arbol.children_left[i])
+        if izquierda == -1:
+            nombre = f"{prefijo}_hoja{i}"
+            iniciales.append(numpy_helper.from_array(np.asarray(hoja(i), np.float32), nombre))
+            return nombre
+        derecha = int(arbol.children_right[i])
+
+        rasgo = int(arbol.feature[i])
+        columna = columnas.get(rasgo)
+        if columna is None:
+            columna = f"{prefijo}_columna{rasgo}"
+            indice = f"{prefijo}_indice{rasgo}"
+            iniciales.append(numpy_helper.from_array(np.array([rasgo], np.int64), indice))
+            nodos.append(helper.make_node("Gather", [z, indice], [columna], axis=1))
+            columnas[rasgo] = columna
+
+        rama_izquierda = visitar(izquierda)
+        rama_derecha = visitar(derecha)
+        umbral = f"{prefijo}_umbral{i}"
+        iniciales.append(
+            numpy_helper.from_array(np.array([[float(arbol.threshold[i])]], np.float32), umbral)
+        )
+        condicion = f"{prefijo}_menor{i}"
+        nodos.append(helper.make_node("Less", [columna, umbral], [condicion]))
+        salida = f"{prefijo}_nodo{i}"
+        nodos.append(helper.make_node("Where", [condicion, rama_izquierda, rama_derecha], [salida]))
+        return salida
+
+    salida = visitar(0)
+    return nodos, iniciales, salida
+
+
+def _sumar(nodos: list[onnx.NodeProto], piezas: list[str], nombre: str) -> str:
+    """Suma los tensores en cadena (sin `Sum` variádico: es más fácil de leer en el grafo)."""
+    actual = piezas[0]
+    for posicion, pieza in enumerate(piezas[1:]):
+        salida = f"{nombre}_{posicion}"
+        nodos.append(helper.make_node("Add", [actual, pieza], [salida]))
+        actual = salida
+    return actual
+
+
+def cabeza_de(
+    nombre: str,
+    modelo,
+    z_entrenamiento: np.ndarray,
+    y_entrenamiento: np.ndarray,
+    clases: int,
+) -> Callable[[str, int], tuple[list, list]]:
+    """Devuelve cómo escribir esa cabeza en ONNX: recibe el nombre de las features normalizadas."""
+    if nombre in ("perceptron", "logistica"):
+        pesos = np.asarray(modelo.coef_, np.float32)
+        sesgos = np.asarray(modelo.intercept_, np.float32).reshape(-1)
+        if pesos.shape[0] == 1:  # dos clases: una sola fila de pesos
+            pesos = np.concatenate([-pesos, pesos], axis=0)
+            sesgos = np.array([-sesgos[0], sesgos[0]], np.float32)
+
+        def construir(z: str, k: int) -> tuple[list, list]:
+            del k
+            nodos = [helper.make_node("Gemm", [z, "cabeza_pesos", "cabeza_sesgos"], ["logits"], transB=1)]
+            iniciales = [
+                numpy_helper.from_array(pesos, "cabeza_pesos"),
+                numpy_helper.from_array(sesgos, "cabeza_sesgos"),
+            ]
+            return nodos, iniciales
+
+        return construir
+
+    if nombre == "mlp":
+        pesos = [np.asarray(w, np.float32) for w in modelo.coefs_]
+        sesgos = [np.asarray(b, np.float32).reshape(-1) for b in modelo.intercepts_]
+
+        def construir(z: str, k: int) -> tuple[list, list]:
+            del k
+            nodos: list[onnx.NodeProto] = []
+            iniciales: list[onnx.TensorProto] = []
+            anterior = z
+            ultima = len(pesos) - 1
+            for capa in range(len(pesos)):
+                salida = "logits" if capa == ultima else f"capa{capa}"
+                nodos.append(
+                    helper.make_node("Gemm", [anterior, f"pesos{capa}", f"sesgos{capa}"], [salida])
+                )
+                iniciales.append(numpy_helper.from_array(pesos[capa], f"pesos{capa}"))
+                iniciales.append(numpy_helper.from_array(sesgos[capa], f"sesgos{capa}"))
+                if capa != ultima:
+                    activada = f"relu{capa}"
+                    nodos.append(helper.make_node("Relu", [salida], [activada]))
+                    anterior = activada
+            return nodos, iniciales
+
+        return construir
+
+    if nombre == "arbol":
+
+        def construir(z: str, k: int) -> tuple[list, list]:
+            del k
+
+            def hoja(i: int) -> np.ndarray:
+                valores = np.asarray(modelo.tree_.value[i][0], np.float64).reshape(1, -1)
+                return valores / max(valores.sum(), 1e-9)
+
+            trozos, fijos, salida = _arbol_a_onnx(modelo.tree_, z, "arbol", hoja)
+            # La raíz del árbol se llama `logits`: es lo que espera el resto del modelo.
+            return trozos + [helper.make_node("Identity", [salida], ["logits"])], fijos
+
+        return construir
+
+    if nombre == "bosque":
+
+        def construir(z: str, k: int) -> tuple[list, list]:
+            nodos: list[onnx.NodeProto] = []
+            iniciales: list[onnx.TensorProto] = []
+            votos: list[str] = []
+            for posicion, arbol in enumerate(modelo.estimators_):
+                prefijo = f"arbol{posicion}"
+
+                def hoja(i: int, uno=arbol) -> np.ndarray:
+                    valores = np.asarray(uno.tree_.value[i][0], np.float64).reshape(1, -1)
+                    return valores / max(valores.sum(), 1e-9)
+
+                trozos, fijos, salida = _arbol_a_onnx(arbol.tree_, z, prefijo, hoja)
+                nodos.extend(trozos)
+                iniciales.extend(fijos)
+                votos.append(salida)
+            suma = _sumar(nodos, votos, "votos")
+            iniciales.append(numpy_helper.from_array(np.array([float(len(votos))], np.float32), "cuantos"))
+            nodos.append(helper.make_node("Div", [suma, "cuantos"], ["logits"]))
+            del k
+            return nodos, iniciales
+
+        return construir
+
+    if nombre == "potenciado":
+
+        def construir(z: str, k: int) -> tuple[list, list]:
+            nodos: list[onnx.NodeProto] = []
+            iniciales: list[onnx.TensorProto] = []
+            arboles = modelo.estimators_.shape[0]
+            partida = _partida_de_gb(modelo)
+            iniciales.append(numpy_helper.from_array(np.array([modelo.learning_rate], np.float32), "ritmo"))
+            partes: list[str] = []
+            for clase in range(k):
+                piezas: list[str] = []
+                for posicion in range(arboles):
+                    arbol = modelo.estimators_[posicion, clase].tree_
+
+                    def hoja(i: int, uno=arbol) -> np.ndarray:
+                        return np.array([[float(uno.value[i][0][0])]], np.float32)
+
+                    trozos, fijos, salida = _arbol_a_onnx(arbol, z, f"gb{clase}_{posicion}", hoja)
+                    nodos.extend(trozos)
+                    iniciales.extend(fijos)
+                    piezas.append(salida)
+                suma = _sumar(nodos, piezas, f"gb_suma{clase}")
+                escalada = f"gb_escala{clase}"
+                nodos.append(helper.make_node("Mul", [suma, "ritmo"], [escalada]))
+                base = f"gb_base{clase}"
+                iniciales.append(numpy_helper.from_array(np.array([[float(partida[clase])]], np.float32), base))
+                con_base = f"gb_clase{clase}"
+                nodos.append(helper.make_node("Add", [escalada, base], [con_base]))
+                partes.append(con_base)
+            nodos.append(helper.make_node("Concat", partes, ["logits"], axis=1))
+            return nodos, iniciales
+
+        return construir
+
+    if nombre == "vecinos":
+        referencia = np.asarray(z_entrenamiento, np.float32)
+        norma = np.sqrt(np.mean(referencia * referencia, axis=1, keepdims=True)) + 1e-6
+        referencia = (referencia / norma).astype(np.float32)
+        # Una fila de ceros y unos por foto de referencia: la media de los vecinos es su proporción de clases.
+        etiquetas = np.zeros((len(referencia), clases), np.float32)
+        etiquetas[np.arange(len(referencia)), np.asarray(y_entrenamiento, np.int64)] = 1.0
+        vecinos = int(getattr(modelo, "n_neighbors", 1))
+
+        def construir(z: str, k: int) -> tuple[list, list]:
+            del k
+            nodos: list[onnx.NodeProto] = [
+                helper.make_node("Mul", [z, z], ["cuadrados"]),
+                helper.make_node("ReduceMean", ["cuadrados"], ["energia"], axes=[1], keepdims=1),
+                helper.make_node("Add", ["energia", "pizca_norma"], ["energia_mas"]),
+                helper.make_node("Sqrt", ["energia_mas"], ["norma"]),
+                helper.make_node("Div", [z, "norma"], ["normalizado"]),
+                helper.make_node("Gemm", ["normalizado", "vecinos_referencia"], ["parecido"], transB=1),
+                helper.make_node(
+                    "TopK", ["parecido", "cuantos_vecinos"], ["mejores", "indices"], axis=1, largest=1, sorted=1
+                ),
+                helper.make_node("Gather", ["vecinos_clases", "indices"], ["etiquetas_vecinas"], axis=0),
+                helper.make_node("ReduceMean", ["etiquetas_vecinas"], ["logits"], axes=[1], keepdims=0),
+            ]
+            iniciales = [
+                numpy_helper.from_array(np.array([SUAVE], np.float32), "pizca_norma"),
+                numpy_helper.from_array(np.array([vecinos], np.int64), "cuantos_vecinos"),
+                numpy_helper.from_array(referencia, "vecinos_referencia"),
+                numpy_helper.from_array(etiquetas, "vecinos_clases"),
+            ]
+            return nodos, iniciales
+
+        return construir
+
+    raise ValueError(f"no sé escribir la cabeza {nombre}")
+
+
+def _partida_de_gb(modelo: GradientBoostingClassifier) -> np.ndarray:
+    """El punto de partida del gradient boosting: su decision_function menos lo que aportan sus árboles."""
+    cero = np.zeros((1, modelo.n_features_in_), np.float64)
+    crudo = np.asarray(modelo.decision_function(cero), np.float64).reshape(-1)
+    aporte = np.zeros_like(crudo)
+    for posicion in range(modelo.estimators_.shape[0]):
+        for clase in range(modelo.estimators_.shape[1]):
+            aporte[clase] += float(modelo.estimators_[posicion, clase].predict(cero)[0])
+    return (crudo - modelo.learning_rate * aporte).astype(np.float32)
+
+
+# --------------------------------------------------------------------------------------------------
+# Los siete candidatos, la misma partición para todos.
+# --------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Resultado:
+    nombre: str
+    modelo: object
+    val: float
+    cv: float
+    confusion: np.ndarray
+
+
+def candidatos(k: int) -> list[tuple[str, object]]:
+    vecinos = int(min(7, max(3, k)))
+    return [
+        ("perceptron", Perceptron(max_iter=4000, random_state=SEMILLA)),
+        ("logistica", LogisticRegression(max_iter=6000, C=1.0, random_state=SEMILLA)),
+        ("arbol", DecisionTreeClassifier(max_depth=8, min_samples_leaf=2, random_state=SEMILLA)),
+        ("bosque", RandomForestClassifier(n_estimators=200, random_state=SEMILLA, n_jobs=-1)),
+        ("potenciado", GradientBoostingClassifier(n_estimators=120, max_depth=3, random_state=SEMILLA)),
+        ("mlp", MLPClassifier(hidden_layer_sizes=(24,), alpha=1e-3, max_iter=2000, random_state=SEMILLA)),
+        ("vecinos", KNeighborsClassifier(n_neighbors=vecinos, metric="cosine", weights="uniform")),
+    ]
+
+
+def comparar(
+    z_entrenamiento: np.ndarray,
+    y_entrenamiento: np.ndarray,
+    z_limpio: np.ndarray,
+    y_limpio: np.ndarray,
+    z_validacion: np.ndarray,
+    y_validacion: np.ndarray,
+    clases: int,
+) -> list[Resultado]:
+    """Entrena y mide los siete con la misma partición: validación de verdad y una referencia cruzada."""
+    pliegues = int(min(5, np.bincount(y_limpio, minlength=clases).min()))
+    resultados: list[Resultado] = []
+    for nombre, estimador in candidatos(clases):
+        ajustado = clone(estimador).fit(z_entrenamiento, y_entrenamiento)
+        if len(y_validacion):
+            dicho = np.asarray(ajustado.predict(z_validacion)).reshape(-1)
+            confusion = np.zeros((clases, clases), int)
+            for real, prediccion in zip(y_validacion, dicho):
+                confusion[int(real), int(prediccion)] += 1
+            val = float(np.trace(confusion) / confusion.sum())
+        else:
+            confusion = np.zeros((clases, clases), int)
+            val = float("nan")
+
+        aciertos = []
+        if 2 <= pliegues <= len(y_limpio) // 2:
+            reparto = StratifiedKFold(n_splits=pliegues, shuffle=True, random_state=SEMILLA)
+            for dentro, fuera in reparto.split(z_limpio, y_limpio):
+                otro = clone(estimador).fit(z_limpio[dentro], y_limpio[dentro])
+                aciertos.append(float(otro.score(z_limpio[fuera], y_limpio[fuera])))
+        cv = float(np.mean(aciertos)) if aciertos else float("nan")
+        resultados.append(Resultado(nombre, ajustado, val, cv, confusion))
+        print(f"  · {nombre:11} entrenado y medido")
+    return resultados
+
+
+def _porcentaje(valor: float) -> str:
+    return "    —" if not np.isfinite(valor) else f"{valor:5.0%}"
+
+
+def mostrar_tabla(resultados: list[Resultado], contenedores: tuple[str, ...]) -> None:
+    cabecera = f"{'algoritmo':<12} {'valida':>6} {'cruza':>6}  " + " ".join(f"{c[:9]:>9}" for c in contenedores)
+    print(cabecera)
+    for resultado in resultados:
+        filas = resultado.confusion
+        acierto_clase = []
+        for clase in range(len(contenedores)):
+            total = int(filas[clase].sum())
+            acierto_clase.append(filas[clase, clase] / total if total else float("nan"))
+        print(
+            f"{resultado.nombre:<12} {_porcentaje(resultado.val)} {_porcentaje(resultado.cv)}  "
+            + " ".join(f"{_porcentaje(v):>9}" for v in acierto_clase)
+        )
+
+
+def mostrar_confusion(resultado: Resultado, contenedores: tuple[str, ...]) -> None:
+    print(f"  {resultado.nombre}")
+    print("    real ↓ / dice → " + " ".join(f"{c[:9]:>9}" for c in contenedores))
+    for fila, real in enumerate(contenedores):
+        if not resultado.confusion[fila].sum():
+            continue
+        print(f"    {real:<14} " + " ".join(f"{int(v):>9}" for v in resultado.confusion[fila]))
+
+
+# --------------------------------------------------------------------------------------------------
+# Escribir el modelo final: el grafo de características, la normalización y la cabeza ganadora.
+# --------------------------------------------------------------------------------------------------
+
+
+def escribir_modelo(
+    destino: Path,
+    media: np.ndarray,
+    desviacion: np.ndarray,
+    cabeza,
+    clases: int,
+    contenedores: tuple[str, ...],
+) -> Path:
+    nodos, iniciales = rasgos_del_grafo()
+    nodos.append(helper.make_node("Sub", ["rasgos", "media_rasgos"], ["centrados"]))
+    nodos.append(helper.make_node("Div", ["centrados", "desviacion_rasgos"], ["trazos"]))
+    iniciales.append(numpy_helper.from_array(np.asarray(media, np.float32), "media_rasgos"))
+    iniciales.append(numpy_helper.from_array(np.asarray(desviacion, np.float32), "desviacion_rasgos"))
+
+    mas_nodos, mas_iniciales = cabeza("trazos", clases)
+    nodos.extend(mas_nodos)
+    iniciales.extend(mas_iniciales)
+
+    # De las clases que reconoces a las cinco salidas, en el orden de CONTENEDORES. Las que no usas, a -1e4.
+    mapa = np.zeros((len(CONTENEDORES), clases), np.float32)
+    sesgo = np.full(len(CONTENEDORES), -1e4, np.float32)
+    for columna, contenedor in enumerate(contenedores):
+        mapa[CONTENEDORES.index(contenedor), columna] = 1.0
+        sesgo[CONTENEDORES.index(contenedor)] = 0.0
+    nodos.append(helper.make_node("Gemm", ["logits", "mapa", "sesgo"], ["puntuaciones"], transB=1))
+    iniciales.append(numpy_helper.from_array(mapa, "mapa"))
+    iniciales.append(numpy_helper.from_array(sesgo, "sesgo"))
+
+    grafo = helper.make_graph(
+        nodos,
+        "a-que-contenedor-va-esto",
+        [helper.make_tensor_value_info("foto", TensorProto.FLOAT, ["n", 3, LADO, LADO])],
+        [helper.make_tensor_value_info("puntuaciones", TensorProto.FLOAT, ["n", len(CONTENEDORES)])],
+        iniciales,
+    )
+    modelo = helper.make_model(grafo, opset_imports=[helper.make_opsetid("", OPSET)])
+    modelo.ir_version = 8
+    onnx.checker.check_model(modelo)
     destino.parent.mkdir(exist_ok=True)
-    onnx.save(a_onnx(media, desviacion, pesos, sesgos), str(destino))
-    print(f"Entrenado con {len(y)} fotos: " + ", ".join(f"{c} {int((y == CONTENEDORES.index(c)).sum())}" for c in trabajo.contenedores))
-    print(f"Guardado en {destino.relative_to(raiz).as_posix()}. Ahora: uv run comprobar.py")
+    onnx.save(modelo, str(destino))
+    return destino
+
+
+# --------------------------------------------------------------------------------------------------
+# Fotos, y las pruebas de después de entrenar.
+# --------------------------------------------------------------------------------------------------
+
+
+def leer_fotos(
+    raiz: Path, contenedores: tuple[str, ...]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Tus fotos preparadas como las ve el modelo: (fotos de entrenar, clases, validación, clases)."""
+
+    def leer(carpeta: str) -> tuple[np.ndarray, np.ndarray]:
+        fotos, clases = [], []
+        for posicion, contenedor in enumerate(contenedores):
+            for foto in fotos_de(raiz / carpeta / contenedor):
+                fotos.append(preparar(foto)[0])
+                clases.append(posicion)
+        if not fotos:
+            raise SystemExit(f"No hay fotos en {carpeta}/<contenedor>/: pon unas cuantas de cada contenedor.")
+        return np.stack(fotos).astype(np.float32), np.asarray(clases, np.int64)
+
+    entrenamiento, y_entrenamiento = leer("fotos")
+    if any(fotos_de(raiz / "validacion" / c) for c in contenedores):
+        validacion, y_validacion = leer("validacion")
+    else:
+        print("  Aviso: no hay fotos en validacion/. La comparación se queda sin la prueba de verdad.")
+        validacion = np.empty((0, 3, LADO, LADO), np.float32)
+        y_validacion = np.empty(0, np.int64)
+    return entrenamiento, y_entrenamiento, validacion, y_validacion
+
+
+def _dicho_por_el_onnx(modelo: Modelo, fotos: np.ndarray, contenedores: tuple[str, ...]) -> np.ndarray:
+    indices = [CONTENEDORES.index(c) for c in contenedores]
+    dicho = []
+    for posicion in range(len(fotos)):
+        puntos = modelo.puntuaciones(fotos[posicion:posicion + 1])
+        dicho.append(int(np.argmax([puntos[i] for i in indices])))
+    return np.asarray(dicho, np.int64)
+
+
+def _acierto(dicho: np.ndarray, y: np.ndarray) -> float:
+    return float(np.mean(dicho == y)) if len(y) else float("nan")
+
+
+def _mas_oscura(fotos: np.ndarray) -> np.ndarray:
+    """La lámpara de casa por la noche: la misma foto, mucho más oscura."""
+    return np.clip(fotos ** 1.9, 0.0, 1.0).astype(np.float32)
+
+
+def _luz_calida(fotos: np.ndarray) -> np.ndarray:
+    """Bombilla de casa: menos azul y más rojo, como cuando no hay ventana."""
+    ganancia = np.array([1.10, 0.98, 0.88], np.float32).reshape(1, 3, 1, 1)
+    return np.clip(fotos * ganancia, 0.0, 1.0).astype(np.float32)
+
+
+def _de_cerca(fotos: np.ndarray) -> np.ndarray:
+    """El residuo llenando la foto: se recorta el centro y se vuelve a estirar."""
+    lado = int(LADO * 0.78)
+    sobra = (LADO - lado) // 2
+    cerca = []
+    for foto in fotos:
+        pixeles = (np.transpose(foto, (1, 2, 0)) * 255.0).astype(np.uint8)
+        imagen = Image.fromarray(pixeles).crop((sobra, sobra, sobra + lado, sobra + lado))
+        imagen = imagen.resize((LADO, LADO), Image.BILINEAR)
+        cerca.append(np.asarray(imagen, np.float32).transpose(2, 0, 1) / 255.0)
+    return np.stack(cerca).astype(np.float32)
+
+
+def pruebas_de_robustez(modelo: Modelo, validacion: np.ndarray, y: np.ndarray, contenedores: tuple[str, ...]) -> None:
+    """Lo mismo que el profesor puede cambiar con el móvil: luz y distancia."""
+    print("\n  ¿Aguanta otra luz y otra distancia? (tus fotos de validación, retocadas)")
+    for nombre, fotos in (
+        ("tal cual", validacion),
+        ("de noche (lámpara)", _mas_oscura(validacion)),
+        ("luz cálida", _luz_calida(validacion)),
+        ("de cerca (recorte)", _de_cerca(validacion)),
+    ):
+        dicho = _dicho_por_el_onnx(modelo, fotos, contenedores)
+        print(f"    {nombre:<20} {_acierto(dicho, y):5.0%}")
+
+
+# --------------------------------------------------------------------------------------------------
+# El recorrido entero.
+# --------------------------------------------------------------------------------------------------
+
+
+def entrenar(raiz: Path) -> Path:
+    try:
+        trabajo = leer_trabajo(raiz / "trabajo.toml")
+    except TrabajoMalEscrito as error:
+        raise SystemExit(f"trabajo.toml: {error}\n  Para ver qué falla: uv run comprobar.py") from None
+    contenedores = trabajo.contenedores
+    clases = len(contenedores)
+    print(f"Contenedores: {', '.join(contenedores)} · tu nota llega como mucho a {trabajo.tope}")
+
+    fotos, y_fotos, validacion, y_validacion = leer_fotos(raiz, contenedores)
+    cuentas = np.bincount(y_fotos, minlength=clases)
+    print("  Fotos para entrenar: " + ", ".join(f"{c} {int(n)}" for c, n in zip(contenedores, cuentas)))
+    if len(y_validacion):
+        cuentas_val = np.bincount(y_validacion, minlength=clases)
+        print("  Fotos de validación: " + ", ".join(f"{c} {int(n)}" for c, n in zip(contenedores, cuentas_val)))
+    escasas = [c for c, n in zip(contenedores, cuentas) if n < 10]
+    if escasas:
+        print(f"  Aviso: pocas fotos de {', '.join(escasas)}: con menos de 10 la comparación es ruidosa.")
+
+    print("\nSacando características con onnxruntime (el mismo grafo que irá dentro del modelo)…")
+    sesion = sesion_de(modelo_de_rasgos())
+    limpio = rasgos_de(sesion, fotos)
+    rasgos = [limpio]
+    azar = np.random.default_rng(SEMILLA)
+    for ronda in range(AUMENTOS):
+        copias = np.stack([aumentar(foto, azar) for foto in fotos])
+        rasgos.append(rasgos_de(sesion, copias))
+        del copias
+        print(f"  · copia retocada {ronda + 1} de {AUMENTOS}: {len(fotos)} fotos")
+    crudos = np.concatenate(rasgos, axis=0)
+    y_entrenamiento = np.tile(y_fotos, AUMENTOS + 1)
+    print(f"  {crudos.shape[1]} características por foto, {len(y_entrenamiento)} fotos para entrenar")
+
+    media = limpio.mean(axis=0)
+    desviacion = limpio.std(axis=0) + 1e-6
+    z_entrenamiento = ((crudos - media) / desviacion).astype(np.float32)
+    z_limpio = ((limpio - media) / desviacion).astype(np.float32)
+    z_validacion = (
+        ((rasgos_de(sesion, validacion) - media) / desviacion).astype(np.float32)
+        if len(y_validacion)
+        else np.empty((0, crudos.shape[1]), np.float32)
+    )
+
+    print("\nComparando los siete algoritmos con la misma partición…")
+    resultados = comparar(z_entrenamiento, y_entrenamiento, z_limpio, y_fotos, z_validacion, y_validacion, clases)
+    print()
+    mostrar_tabla(resultados, contenedores)
+    print("\n  valida = acierto con validacion/ (lo que no ha visto) · cruza = 5 pliegues en fotos/ (referencia)")
+    print("  por contenedor: de las fotos de validación de ese contenedor, cuántas acierta\n")
+
+    ganador = max(resultados, key=lambda r: (np.nan_to_num(r.val, nan=-1.0), np.nan_to_num(r.cv, nan=-1.0)))
+    print("Matrices de confusión (filas = lo que es, columnas = lo que dice):")
+    for resultado in resultados:
+        mostrar_confusion(resultado, contenedores)
+        print()
+
+    cabeza = cabeza_de(ganador.nombre, ganador.modelo, z_entrenamiento, y_entrenamiento, clases)
+    destino = escribir_modelo(raiz / "modelo" / "modelo.onnx", media, desviacion, cabeza, clases, contenedores)
+
+    print(f"Gana «{ganador.nombre}»: {_porcentaje(ganador.val).strip() or '—'} en validación")
+    print(f"  Guardado en {destino.relative_to(raiz).as_posix()} ({destino.stat().st_size / 1024:.0f} KB)")
+
+    modelo = Modelo(destino)  # revisa el fichero con las mismas reglas que la corrección
+    print("  contenedor.py acepta el modelo: una entrada (n, 3, 224, 224) y cinco números de salida")
+
+    if len(y_validacion):
+        dicho_onnx = _dicho_por_el_onnx(modelo, validacion, contenedores)
+        dicho_scikit = np.asarray(ganador.modelo.predict(z_validacion)).reshape(-1)
+        coinciden = float(np.mean(dicho_onnx == dicho_scikit))
+        print(f"  El ONNX dice lo mismo que scikit-learn en {coinciden:.0%} de las fotos de validación")
+        if coinciden < 1.0:
+            print("  ! Ojo: alguna diferencia viene del redondeo de los números, revísala antes de entregar.")
+        pruebas_de_robustez(modelo, validacion, y_validacion, contenedores)
+
+    inicio = time.perf_counter()
+    for _ in range(10):
+        modelo.puntuaciones(validacion[:1] if len(validacion) else fotos[:1])
+    por_foto = (time.perf_counter() - inicio) / 10 * 1000
+    print(f"\n  Tarda {por_foto:.0f} ms por foto (el tope del trabajo son 2000 ms)")
+
+    print("\nAhora: uv run comprobar.py, y cuando te convenza, git add . && git commit y git push.")
     return destino
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="replace")  # una consola de Windows sin UTF-8 no rompe por un ·
     entrenar(AQUI)

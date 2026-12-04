@@ -7,9 +7,9 @@ contenedores = ["amarillo", "azul", "verde", "organico"]
 # Cómo tiene que hacer el profesor sus fotos para que tu modelo funcione. Siempre hace un solo residuo por
 # foto, entero, en el centro, con su móvil y sin flash. Lo que no pongas aquí, lo elige él.
 [fotos_del_profesor]
-fondo = "cualquiera"      # "blanco", "liso" (de un solo color) o "cualquiera"
-luz = "cualquiera"        # "dia" (luz de ventana o de calle), "lampara" (luz de casa) o "cualquiera"
-distancia = "cualquiera"  # "cerca" (el residuo llena la foto), "media" (se ve entero y algo alrededor) o "cualquiera"
+fondo = "liso"      # "blanco", "liso" (de un solo color) o "cualquiera"
+luz = "dia"        # "dia" (luz de ventana o de calle), "lampara" (luz de casa) o "cualquiera"
+distancia = "media"  # "cerca" (el residuo llena la foto), "media" (se ve entero y algo alrededor) o "cualquiera"
 nota = "formato jpg"                 # una sola línea, si hace falta algo más (como mucho 140 letras)
 
 # De dónde salen tus fotos de fotos/ y validacion/.
