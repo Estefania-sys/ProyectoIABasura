@@ -1,0 +1,25 @@
+{
+  "aula": 1,
+  "tarea": "ia-nube-t04",
+  "modulo": "ia-nube",
+  "titulo": "¿A qué contenedor va esto?",
+  "ejecucion": "central",
+  "tests": {
+    "motor": "pytest",
+    "comando": "PYTHONPATH=\"$HOME/sitio\" python3 -B -m pytest -q --junitxml=target/surefire-reports/TEST-pytest.xml",
+    "informe": "target/surefire-reports/*.xml",
+    "timeoutMin": 3
+  },
+  "ce": [
+    {
+      "id": "1.a",
+      "enunciado": "Tu trabajo.toml se entiende y el profesor puede hacer las fotos que pides con su móvil, sin dudas ni material raro.",
+      "casos": 1
+    },
+    {
+      "id": "1.b",
+      "enunciado": "Tu modelo/modelo.onnx se acepta (solo números, la foto preparada de entrada y cinco números de salida) y dice un contenedor en menos de 2 segundos.",
+      "casos": 1
+    }
+  ]
+}

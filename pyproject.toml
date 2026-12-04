@@ -1,0 +1,12 @@
+[project]
+name = "ia-nube-t04"
+version = "1.0.0"
+description = "¿A qué contenedor va esto? Un modelo que dice a qué contenedor va un residuo a partir de una foto."
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "numpy>=2.1",
+    "pillow>=11",
+    "onnx>=1.17",
+    "onnxruntime>=1.20",
+    "scikit-learn>=1.5",
+]
