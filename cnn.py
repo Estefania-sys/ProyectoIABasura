@@ -8,10 +8,14 @@ una capa lineal), así que `contenedor.py` lo acepta y no hay bucles ni condicio
 
 Se entrena por épocas y guarda un checkpoint después de cada una: si se corta, al volver a lanzarlo sigue
 donde se quedó en vez de empezar de cero.
+
+Con GPU NVIDIA se entrena en la GPU (`torch.cuda.is_available()`); si no hay, en CPU con varios hilos. La
+red es tan pequeña que el límite no es la tarjeta sino los aumentos de las fotos, que se hacen en CPU.
 """
 
 from __future__ import annotations
 
+import copy
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +31,13 @@ CANALES = (32, 64, 128, 192)
 ABANDONO = 0.3  # dropout antes de la capa final
 APRENDIZAJE = 1e-3
 DECAIMIENTO = 1e-4
+
+
+def dispositivo(preferido: str | None = None) -> torch.device:
+    """La GPU si la hay: en esta máquina una RTX 5060 Ti tarda la mitad por época que la CPU."""
+    if preferido:
+        return torch.device(preferido)
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 class Red(nn.Module):
@@ -62,10 +73,24 @@ class Red(nn.Module):
         self.register_buffer("mapa", torch.from_numpy(mapa))
         self.register_buffer("sesgo", torch.from_numpy(sesgo))
 
-    def forward(self, foto: torch.Tensor) -> torch.Tensor:
+    def puntuaciones_de_clase(self, foto: torch.Tensor) -> torch.Tensor:
+        """Las puntuaciones de las clases que reconoces, sin el mapa final a las cinco salidas."""
         x = self.piscina(self.cuerpo(foto)).flatten(1)
-        x = self.final(self.abandono(x))
-        return x @ self.mapa.t() + self.sesgo
+        return self.final(self.abandono(x))
+
+    def forward(self, foto: torch.Tensor) -> torch.Tensor:
+        return self.puntuaciones_de_clase(foto) @ self.mapa.t() + self.sesgo
+
+
+class _SoloClases(nn.Module):
+    """La misma red, pero exportada con una salida de `clases` números (para mezclarla con el bosque)."""
+
+    def __init__(self, red: Red):
+        super().__init__()
+        self.red = red
+
+    def forward(self, foto: torch.Tensor) -> torch.Tensor:
+        return self.red.puntuaciones_de_clase(foto)
 
 
 @dataclass
@@ -86,13 +111,16 @@ def _azar(semilla: int) -> torch.Generator:
     return generador
 
 
-def _lote(fotos: np.ndarray, y: np.ndarray, indices: np.ndarray, aumentar) -> tuple[torch.Tensor, torch.Tensor]:
+def _lote(
+    fotos: np.ndarray, y: np.ndarray, indices: np.ndarray, aumentar, donde: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Un lote: las fotos tal cual o retocadas (una copia distinta cada vez que se ve la foto)."""
     elegidas = [aumentar(fotos[i]) if aumentar is not None else fotos[i] for i in indices]
-    return torch.from_numpy(np.stack(elegidas).astype(np.float32)), torch.from_numpy(y[indices].astype(np.int64))
+    x = torch.from_numpy(np.stack(elegidas).astype(np.float32)).to(donde, non_blocking=True)
+    return x, torch.from_numpy(y[indices].astype(np.int64)).to(donde, non_blocking=True)
 
 
-def _acierto(red: Red, fotos: np.ndarray, y: np.ndarray, clases: int) -> float:
+def _acierto(red: Red, fotos: np.ndarray, y: np.ndarray, clases: int, donde: torch.device) -> float:
     """Acierto con fotos que la red no ha visto; solo se miran las clases que reconoce el trabajo."""
     if len(y) == 0:
         return float("nan")
@@ -101,8 +129,8 @@ def _acierto(red: Red, fotos: np.ndarray, y: np.ndarray, clases: int) -> float:
     dicho = []
     with torch.no_grad():
         for inicio in range(0, len(fotos), 32):
-            trozo = torch.from_numpy(fotos[inicio:inicio + 32].astype(np.float32))
-            dicho.append(red(trozo)[:, :clases].argmax(dim=1).numpy())
+            trozo = torch.from_numpy(fotos[inicio:inicio + 32].astype(np.float32)).to(donde)
+            dicho.append(red(trozo)[:, :clases].argmax(dim=1).cpu().numpy())
     red.train(estaba_entrenando)
     return float(np.mean(np.concatenate(dicho) == y))
 
@@ -119,14 +147,21 @@ def entrenar(
     semilla: int = 7,
     checkpoint: Path | None = None,
     cada_epoca=None,
+    donde: str | None = None,
+    lote: int = LOTE,
 ) -> Entrenamiento:
-    """Entrena (o continúa) la red. `aumentar` recibe una foto (3, 224, 224) y devuelve otra copia retocada."""
+    """Entrena (o continúa) la red. `aumentar` recibe una foto (3, 224, 224) y devuelve otra copia retocada.
+
+    `donde` fuerza el dispositivo ("cpu", "cuda"); por defecto, la GPU si existe.
+    """
     clases = len(contenedores)
     torch.manual_seed(semilla)
     np.random.seed(semilla)
-    torch.set_num_threads(min(8, torch.get_num_threads() or 8))
+    aparato = dispositivo(donde)
+    if aparato.type == "cpu":
+        torch.set_num_threads(min(8, torch.get_num_threads() or 8))
 
-    red = Red(clases, contenedores, todos)
+    red = Red(clases, contenedores, todos).to(aparato)
     optimizador = torch.optim.AdamW(red.parameters(), lr=APRENDIZAJE, weight_decay=DECAIMIENTO)
     planificador = torch.optim.lr_scheduler.CosineAnnealingLR(optimizador, T_max=max(epocas, 1))
     estado = Entrenamiento(red=red)
@@ -135,6 +170,7 @@ def entrenar(
         guardado = torch.load(checkpoint, map_location="cpu", weights_only=False)
         if guardado.get("clases") == clases and guardado.get("canales") == CANALES:
             red.load_state_dict(guardado["red"])
+            red.to(aparato)
             optimizador.load_state_dict(guardado["optimizador"])
             planificador.load_state_dict(guardado["planificador"])
             estado.epoca = int(guardado.get("epoca", 0))
@@ -151,9 +187,9 @@ def entrenar(
         inicio = time.perf_counter()
         orden = torch.randperm(len(fotos), generator=generador).numpy()
         suma, vistas, aciertos = 0.0, 0, 0
-        for comienzo in range(0, len(orden), LOTE):
-            indices = orden[comienzo:comienzo + LOTE]
-            x, objetivo = _lote(fotos, y, indices, aumentar)
+        for comienzo in range(0, len(orden), lote):
+            indices = orden[comienzo:comienzo + lote]
+            x, objetivo = _lote(fotos, y, indices, aumentar, aparato)
             optimizador.zero_grad(set_to_none=True)
             salida = red(x)[:, :clases]
             perdida = perdida_de(salida, objetivo)
@@ -162,11 +198,13 @@ def entrenar(
             suma += float(perdida.detach()) * len(indices)
             aciertos += int((salida.argmax(dim=1) == objetivo).sum())
             vistas += len(indices)
+            if aparato.type == "cuda":
+                del x, objetivo, salida, perdida
         planificador.step()
         estado.epoca += 1
         estado.segundos_por_epoca = time.perf_counter() - inicio
 
-        val = _acierto(red, validacion, y_validacion, clases) if len(y_validacion) else float("nan")
+        val = _acierto(red, validacion, y_validacion, clases, aparato) if len(y_validacion) else float("nan")
         fila = {
             "epoca": estado.epoca,
             "perdida": suma / max(vistas, 1),
@@ -205,18 +243,30 @@ def entrenar(
     return estado
 
 
-def exportar(red: Red, destino: Path) -> Path:
-    """El ONNX que se entrega: una entrada de (n, 3, 224, 224) y cinco números por foto."""
+def exportar(
+    red: Red,
+    destino: Path,
+    solo_clases: bool = False,
+    entrada: str = "foto",
+    salida: str = "puntuaciones",
+) -> Path:
+    """El ONNX que se entrega: una entrada de (n, 3, 224, 224) y cinco números por foto.
+
+    Con `solo_clases=True` la salida es de `clases` números, sin el mapa a las cinco salidas: es la pieza
+    que se injerta en el modelo mezclado con el bosque (allí el mapa se pone una sola vez, al final).
+    """
     red.eval()
+    modulo = _SoloClases(red) if solo_clases else red
+    cpu = copy.deepcopy(modulo).cpu().eval()  # se exporta desde una copia en CPU, sin tocar la que entrena
     ejemplo = torch.zeros(1, 3, LADO, LADO, dtype=torch.float32)
     destino.parent.mkdir(exist_ok=True)
     torch.onnx.export(
-        red,
+        cpu,
         ejemplo,
         str(destino),
-        input_names=["foto"],
-        output_names=["puntuaciones"],
-        dynamic_axes={"foto": {0: "n"}, "puntuaciones": {0: "n"}},
+        input_names=[entrada],
+        output_names=[salida],
+        dynamic_axes={entrada: {0: "n"}, salida: {0: "n"}},
         opset_version=17,
         do_constant_folding=True,
         dynamo=False,

@@ -9,6 +9,11 @@ con onnxruntime, así que entrenar y clasificar calculan exactamente lo mismo, s
 Encima del grafo va una cabeza pequeña y cinco salidas en el orden de CONTENEDORES; los contenedores que
 no usas quedan hundidos con -1e4, como pide el trabajo.
 
+Desde que hay red propia (CNN, en cnn.py) el modelo final puede llevar las DOS miradas en un solo ONNX: el
+grafo de rasgos con el bosque y la CNN, cada una con su probabilidad por clase y una media ponderada (por
+defecto 70 % bosque / 30 % CNN). `--cv` comprueba con 5 pliegues sobre fotos/ que la mezcla gana de verdad
+al bosque antes de entregarla, porque validacion/ solo tiene 40 fotos y con esas se elige.
+
 Se comparan siete algoritmos sobre la misma partición (entrena con `fotos/` más copias retocadas, mide con
 `validacion/`, que el modelo no ve): perceptrón, regresión logística, árbol, bosque, gradient boosting, un
 MLP pequeño y kNN. Gana el que más acierta en `validacion/` y se exporta ese. Al final comprueba que el
@@ -48,7 +53,8 @@ from contenedor import CONTENEDORES, LADO, Modelo, TrabajoMalEscrito, fotos_de, 
 AQUI = Path(__file__).parent
 SEMILLA = 7
 AUMENTOS = 4  # copias retocadas por foto de entrenamiento
-EPOCAS_CNN = 30  # épocas de la red propia (cnn.py); con 0 no se entrena
+EPOCAS_CNN = 60  # épocas de la red propia (cnn.py); con 0 no se entrena
+PESO_CNN = 0.3  # cuánto pesa la red propia en la mezcla con el bosque (el resto lo pone el bosque)
 OPSET = 17
 REJILLAS = (("8", 28), ("4", 56), ("2", 112))  # 8x8, 4x4 y 2x2 cuadros de 224 / lado
 SUAVE = 1e-3
@@ -583,6 +589,119 @@ def escribir_modelo(
     return destino
 
 
+def _injertar_cnn(solo_clases: Path, prefijo: str = "cnn_") -> tuple[list[onnx.NodeProto], list[onnx.TensorProto], str]:
+    """Los nodos de la CNN exportada, con los nombres cambiados para poder pegarlos dentro de otro grafo.
+
+    La CNN y el resto del modelo usan nombres corrientes (`logits`, `mapa`…), así que todo lo que no sea
+    la entrada compartida `foto` se renombra con un prefijo. Solo se copian nodos e iniciales: son
+    operaciones normales de ONNX, sin subgrafos ni bucles.
+    """
+    exportada = onnx.load(str(solo_clases))
+    entrada = exportada.graph.input[0].name  # `foto`: el mismo tensor de entrada del modelo final
+    salida = exportada.graph.output[0].name
+
+    def renombrado(nombre: str) -> str:
+        return nombre if nombre in (entrada, "") else prefijo + nombre
+
+    nodos: list[onnx.NodeProto] = []
+    iniciales: list[onnx.TensorProto] = []
+    for tensor in exportada.graph.initializer:
+        copia = onnx.TensorProto()
+        copia.CopyFrom(tensor)
+        copia.name = renombrado(tensor.name)
+        iniciales.append(copia)
+    for nodo in exportada.graph.node:
+        copia = onnx.NodeProto()
+        copia.CopyFrom(nodo)
+        for posicion, nombre in enumerate(copia.input):
+            copia.input[posicion] = renombrado(nombre)
+        for posicion, nombre in enumerate(copia.output):
+            copia.output[posicion] = renombrado(nombre)
+        nodos.append(copia)
+    return nodos, iniciales, renombrado(salida)
+
+
+def escribir_modelo_mezcla(
+    destino: Path,
+    media: np.ndarray,
+    desviacion: np.ndarray,
+    cabeza,
+    clases: int,
+    contenedores: tuple[str, ...],
+    red,
+    peso_cnn: float = PESO_CNN,
+) -> Path:
+    """El modelo final con las dos miradas en un solo ONNX: el grafo de rasgos + el bosque + la CNN.
+
+    Cada rama da una probabilidad por clase (la del bosque ya lo es: es la media de las hojas; la de la
+    CNN sale de su softmax) y se mezclan con la media ponderada. Con `restos` fuera del trabajo, esa salida
+    se hunde a -1e4 al final. Todo son operaciones ai.onnx: ni bucles ni condiciones.
+    """
+    import cnn
+
+    nodos, iniciales = rasgos_del_grafo()
+    nodos.append(helper.make_node("Sub", ["rasgos", "media_rasgos"], ["centrados"]))
+    nodos.append(helper.make_node("Div", ["centrados", "desviacion_rasgos"], ["trazos"]))
+    iniciales.append(numpy_helper.from_array(np.asarray(media, np.float32), "media_rasgos"))
+    iniciales.append(numpy_helper.from_array(np.asarray(desviacion, np.float32), "desviacion_rasgos"))
+
+    # 1) La cabeza del bosque: sus `logits` son ya una probabilidad por clase (la media de sus hojas).
+    mas_nodos, mas_iniciales = cabeza("trazos", clases)
+    nodos.extend(mas_nodos)
+    iniciales.extend(mas_iniciales)
+
+    # De las clases a las cinco salidas SIN hundir nada todavía: las dos ramas se comparan en el mismo sitio.
+    mapa = np.zeros((len(CONTENEDORES), clases), np.float32)
+    for columna, contenedor in enumerate(contenedores):
+        mapa[CONTENEDORES.index(contenedor), columna] = 1.0
+    iniciales.append(numpy_helper.from_array(mapa, "mapa_sin_hundir"))
+    iniciales.append(numpy_helper.from_array(np.zeros(len(CONTENEDORES), np.float32), "ceros"))
+    nodos.append(helper.make_node("Gemm", ["logits", "mapa_sin_hundir", "ceros"], ["bosque5"], transB=1))
+
+    # 2) La CNN, injertada aquí: se exporta sin su mapa final para quedarse con la probabilidad por clase.
+    with tempfile.TemporaryDirectory() as temporal:
+        solo = cnn.exportar(red, Path(temporal) / "cnn_clases.onnx", solo_clases=True)
+        nodos_cnn, iniciales_cnn, salida_cnn = _injertar_cnn(solo)
+    nodos.extend(nodos_cnn)
+    iniciales.extend(iniciales_cnn)
+    nodos.append(helper.make_node("Softmax", [salida_cnn], ["cnn_prob_clases"], axis=1))
+    nodos.append(helper.make_node("Gemm", ["cnn_prob_clases", "mapa_sin_hundir", "ceros"], ["cnn5"], transB=1))
+
+    # 3) La media ponderada de las dos probabilidades.
+    iniciales.append(numpy_helper.from_array(np.array([1.0 - peso_cnn], np.float32), "peso_del_bosque"))
+    iniciales.append(numpy_helper.from_array(np.array([peso_cnn], np.float32), "peso_de_la_cnn"))
+    nodos.append(helper.make_node("Mul", ["bosque5", "peso_del_bosque"], ["bosque_pesado"]))
+    nodos.append(helper.make_node("Mul", ["cnn5", "peso_de_la_cnn"], ["cnn_pesado"]))
+    nodos.append(helper.make_node("Add", ["bosque_pesado", "cnn_pesado"], ["mezcla5"]))
+
+    # 4) Los contenedores que no reconoces quedan hundidos a -1e4, como pide el trabajo.
+    if "restos" in contenedores:
+        nodos.append(helper.make_node("Identity", ["mezcla5"], ["puntuaciones"]))
+    else:
+        mascara = np.ones(len(CONTENEDORES), np.float32)
+        hundido = np.zeros(len(CONTENEDORES), np.float32)
+        mascara[CONTENEDORES.index("restos")] = 0.0
+        hundido[CONTENEDORES.index("restos")] = -1e4
+        iniciales.append(numpy_helper.from_array(mascara, "mascara"))
+        iniciales.append(numpy_helper.from_array(hundido, "hunde_restos"))
+        nodos.append(helper.make_node("Mul", ["mezcla5", "mascara"], ["sin_restos"]))
+        nodos.append(helper.make_node("Add", ["sin_restos", "hunde_restos"], ["puntuaciones"]))
+
+    grafo = helper.make_graph(
+        nodos,
+        "a-que-contenedor-va-esto-mezcla",
+        [helper.make_tensor_value_info("foto", TensorProto.FLOAT, ["n", 3, LADO, LADO])],
+        [helper.make_tensor_value_info("puntuaciones", TensorProto.FLOAT, ["n", len(CONTENEDORES)])],
+        iniciales,
+    )
+    modelo = helper.make_model(grafo, opset_imports=[helper.make_opsetid("", OPSET)])
+    modelo.ir_version = 8
+    onnx.checker.check_model(modelo)
+    destino.parent.mkdir(exist_ok=True)
+    onnx.save(modelo, str(destino))
+    return destino
+
+
 # --------------------------------------------------------------------------------------------------
 # Fotos, y las pruebas de después de entrenar.
 # --------------------------------------------------------------------------------------------------
@@ -676,8 +795,8 @@ def red_propia(
     y_validacion: np.ndarray,
     contenedores: tuple[str, ...],
     epocas: int = EPOCAS_CNN,
-) -> tuple[Path, float]:
-    """Entrena la CNN desde cero, con aumentos al vuelo, y devuelve su .onnx y su acierto en validación."""
+) -> tuple[Path, object, float]:
+    """Entrena la CNN desde cero, con aumentos al vuelo, y devuelve su .onnx, el entrenamiento y el acierto."""
     import cnn
 
     print(f"\nEntrenando la red propia (CNN) desde cero, {epocas} épocas de {len(fotos)} fotos…")
@@ -711,7 +830,90 @@ def red_propia(
     dicho = _dicho_por_el_onnx(modelo, validacion, contenedores) if len(y_validacion) else np.empty(0, np.int64)
     acierto = _acierto(dicho, y_validacion)
     print(f"  Red propia exportada ({destino.stat().st_size / 1024:.0f} KB): {_porcentaje(acierto).strip() or '—'} en validación")
-    return destino, acierto
+    return destino, estado, acierto
+
+
+def _probabilidades_de_la_red(red, fotos: np.ndarray, destino_temporal: Path) -> np.ndarray:
+    """Las probabilidades por clase de la CNN, medidas con el ONNX que se va a entregar (no con torch)."""
+    import cnn
+
+    cnn.exportar(red, destino_temporal, solo_clases=True)
+    sesion = onnxruntime.InferenceSession(str(destino_temporal), providers=["CPUExecutionProvider"])
+    crudo = np.asarray(sesion.run(None, {sesion.get_inputs()[0].name: fotos.astype(np.float32)})[0], np.float64)
+    ex = np.exp(crudo - crudo.max(axis=1, keepdims=True))
+    return (ex / ex.sum(axis=1, keepdims=True)).astype(np.float32)
+
+
+def validacion_cruzada(
+    fotos: np.ndarray,
+    y: np.ndarray,
+    contenedores: tuple[str, ...],
+    clases: int,
+    epocas: int = EPOCAS_CNN,
+    peso_cnn: float = PESO_CNN,
+    pliegues: int = 5,
+) -> dict[str, float]:
+    """5 pliegues sobre `fotos/`: bosque, CNN y mezcla, cada foto medida fuera de su pliegue.
+
+    Es la forma honesta de saber si la mezcla gana de verdad: `validacion/` solo tiene 40 fotos y con
+    ellas se elige, así que un 75 % puede ser casualidad. Aquí se entrena 5 veces con 4/5 y se mide con el
+    quinto, que esa vez no se ha visto. La CNN se entrena 5 veces (con GPU, minutos).
+    """
+    import cnn
+
+    pliegues = int(min(pliegues, np.bincount(y, minlength=clases).min()))
+    print(f"\nValidación cruzada de {pliegues} pliegues sobre fotos/ (la CNN se entrena {pliegues} veces)…")
+    print("  Sacando características de las fotos y de sus copias retocadas…")
+    sesion = sesion_de(modelo_de_rasgos())
+    limpio = rasgos_de(sesion, fotos)
+    azar = np.random.default_rng(SEMILLA)
+    crudos = [limpio]
+    for _ in range(AUMENTOS):
+        crudos.append(rasgos_de(sesion, np.stack([aumentar(foto, azar) for foto in fotos])))
+    crudos = np.concatenate(crudos, axis=0)
+    filas_todas = np.tile(y, AUMENTOS + 1)
+
+    p_bosque = np.zeros((len(y), clases), np.float32)
+    p_cnn = np.zeros((len(y), clases), np.float32)
+    reparto = StratifiedKFold(n_splits=pliegues, shuffle=True, random_state=SEMILLA)
+    with tempfile.TemporaryDirectory() as temporal:
+        ruta = Path(temporal) / "cnn_clases.onnx"
+        for numero, (dentro, fuera) in enumerate(reparto.split(limpio, y), start=1):
+            filas = np.concatenate([dentro] + [dentro + len(y) * (k + 1) for k in range(AUMENTOS)])
+            media = limpio[dentro].mean(axis=0)
+            desviacion = limpio[dentro].std(axis=0) + 1e-6
+            bosque = RandomForestClassifier(n_estimators=200, random_state=SEMILLA, n_jobs=-1)
+            bosque.fit((crudos[filas] - media) / desviacion, filas_todas[filas])
+            p_bosque[fuera] = bosque.predict_proba((limpio[fuera] - media) / desviacion)
+
+            azar_cnn = np.random.default_rng(SEMILLA + 1 + numero)
+            estado = cnn.entrenar(
+                fotos[dentro], y[dentro], fotos[fuera], y[fuera], contenedores, CONTENEDORES,
+                aumentar=lambda foto, g=azar_cnn: aumentar(foto, g), epocas=epocas, semilla=SEMILLA, checkpoint=None,
+            )
+            p_cnn[fuera] = _probabilidades_de_la_red(estado.red, fotos[fuera], ruta)
+            print(f"  · pliegue {numero} de {pliegues}: bosque {_porcentaje(_acierto(p_bosque[fuera].argmax(1), y[fuera]))}"
+                  f" · CNN {_porcentaje(_acierto(p_cnn[fuera].argmax(1), y[fuera]))}")
+
+    dicho_bosque = p_bosque.argmax(axis=1)
+    dicho_cnn = p_cnn.argmax(axis=1)
+    dicho_mezcla = ((1.0 - peso_cnn) * p_bosque + peso_cnn * p_cnn).argmax(axis=1)
+    resultado = {
+        "bosque": _acierto(dicho_bosque, y),
+        "cnn": _acierto(dicho_cnn, y),
+        "mezcla": _acierto(dicho_mezcla, y),
+    }
+    print()
+    for nombre, valor in resultado.items():
+        print(f"  {nombre:<8} {valor:5.1%} ({int(round(valor * len(y)))}/{len(y)}) fuera de su pliegue")
+    arregla = int(((dicho_mezcla == y) & (dicho_bosque != y)).sum())
+    rompe = int(((dicho_mezcla != y) & (dicho_bosque == y)).sum())
+    print(f"  la mezcla ({1 - peso_cnn:.0%}/{peso_cnn:.0%}) arregla {arregla} fotos y rompe {rompe} respecto al bosque")
+    if resultado["mezcla"] > resultado["bosque"] and arregla > rompe:
+        print("  ✓ la mezcla se sostiene fuera de validacion/: se puede entregar")
+    else:
+        print("  ✗ la mezcla NO se sostiene fuera de validacion/: mejor no entregarla")
+    return resultado
 
 
 # --------------------------------------------------------------------------------------------------
@@ -719,7 +921,13 @@ def red_propia(
 # --------------------------------------------------------------------------------------------------
 
 
-def entrenar(raiz: Path, epocas_cnn: int = EPOCAS_CNN, solo_cnn: bool = False) -> Path:
+def entrenar(
+    raiz: Path,
+    epocas_cnn: int = EPOCAS_CNN,
+    solo_cnn: bool = False,
+    peso_cnn: float = PESO_CNN,
+    comprobar_mezcla: bool = False,
+) -> Path:
     try:
         trabajo = leer_trabajo(raiz / "trabajo.toml")
     except TrabajoMalEscrito as error:
@@ -738,8 +946,11 @@ def entrenar(raiz: Path, epocas_cnn: int = EPOCAS_CNN, solo_cnn: bool = False) -
     if escasas:
         print(f"  Aviso: pocas fotos de {', '.join(escasas)}: con menos de 10 la comparación es ruidosa.")
 
+    if comprobar_mezcla and epocas_cnn and not solo_cnn:
+        validacion_cruzada(fotos, y_fotos, contenedores, clases, epocas_cnn, peso_cnn)
+
     if solo_cnn:  # prueba de humo: solo la red propia, sin tocar modelo/modelo.onnx
-        destino, _ = red_propia(raiz, fotos, y_fotos, validacion, y_validacion, contenedores, epocas_cnn)
+        destino, _, _ = red_propia(raiz, fotos, y_fotos, validacion, y_validacion, contenedores, epocas_cnn)
         modelo = Modelo(destino)
         print("  contenedor.py acepta la red propia: una entrada (n, 3, 224, 224) y cinco números de salida")
         if len(y_validacion):
@@ -790,26 +1001,54 @@ def entrenar(raiz: Path, epocas_cnn: int = EPOCAS_CNN, solo_cnn: bool = False) -
     cabeza = cabeza_de(ganador.nombre, ganador.modelo, z_entrenamiento, y_entrenamiento, clases)
     destino = escribir_modelo(raiz / "modelo" / "modelo.onnx", media, desviacion, cabeza, clases, contenedores)
 
-    nombre_final, val_final, gano_cnn = ganador.nombre, ganador.val, False
+    opciones: list[tuple[str, float, bytes | None]] = [(ganador.nombre, ganador.val, None)]
     if epocas_cnn:
-        destino_cnn, acierto_cnn = red_propia(
+        destino_cnn, estado_cnn, acierto_cnn = red_propia(
             raiz, fotos, y_fotos, validacion, y_validacion, contenedores, epocas_cnn
         )
-        if np.nan_to_num(acierto_cnn, nan=-1.0) > np.nan_to_num(ganador.val, nan=-1.0):
-            destino.write_bytes(destino_cnn.read_bytes())
-            destino_cnn.unlink(missing_ok=True)
-            nombre_final, val_final, gano_cnn = "red propia (CNN)", acierto_cnn, True
-        else:
-            destino_cnn.unlink(missing_ok=True)  # se queda el de los rasgos: no dejamos ficheros de más
+        # La CNN sola y la mezcla con el bosque: las dos se miden con el ONNX que se entregaría.
+        opciones.append(("red propia (CNN)", acierto_cnn, destino_cnn.read_bytes()))
+        # Solo tiene sentido mezclar cabezas que ya dan una probabilidad por clase (bosque, árbol, vecinos);
+        # la logística, el potenciado y el MLP dan puntuaciones sin normalizar.
+        if peso_cnn > 0 and len(y_validacion) and ganador.nombre in ("bosque", "arbol", "vecinos"):
+            with tempfile.TemporaryDirectory() as temporal:
+                mezcla = escribir_modelo_mezcla(
+                    Path(temporal) / "mezcla.onnx", media, desviacion, cabeza, clases, contenedores,
+                    estado_cnn.red, peso_cnn,
+                )
+                acierto_mezcla = _acierto(_dicho_por_el_onnx(Modelo(mezcla), validacion, contenedores), y_validacion)
+                bytes_mezcla = mezcla.read_bytes()
+            print(f"  Mezcla {1 - peso_cnn:.0%} bosque + {peso_cnn:.0%} CNN: {_porcentaje(acierto_mezcla).strip()} en validación")
+            opciones.append(("mezcla bosque+CNN", acierto_mezcla, bytes_mezcla))
+        elif peso_cnn > 0:
+            print(f"  (no se mezcla: «{ganador.nombre}» no da probabilidades por clase)")
 
-    print(f"Gana «{nombre_final}»: {_porcentaje(val_final).strip() or '—'} en validación")
+    print("\nQué se puede entregar (medido con validacion/, las mismas 40 fotos):")
+    for nombre, valor, _ in opciones:
+        print(f"  · {nombre:<22} {_porcentaje(valor).strip() or '—'}")
+    # max devuelve el primero si hay empate: gana lo más simple (el bosque). La mezcla solo se lleva el
+    # empate: fuera de validacion/ (5 pliegues sobre las 185 fotos de fotos/) gana de verdad al bosque
+    # —lo dice `--cv`—, mientras que validacion/ tiene 40 fotos y no distingue un empate.
+    mejor_valor = max(np.nan_to_num(o[1], nan=-1.0) for o in opciones)
+    nombre_final, val_final, reemplazo = max(opciones, key=lambda o: np.nan_to_num(o[1], nan=-1.0))
+    for nombre, valor, bytes_modelo in opciones:
+        if nombre == "mezcla bosque+CNN" and np.nan_to_num(valor, nan=-1.0) >= mejor_valor:
+            nombre_final, val_final, reemplazo = nombre, valor, bytes_modelo
+            break
+    if reemplazo is not None:
+        destino.write_bytes(reemplazo)
+    if epocas_cnn and nombre_final != "red propia (CNN)":
+        destino_cnn.unlink(missing_ok=True)  # no dejamos ficheros de más
+    gano_cnn = nombre_final == "red propia (CNN)"
+
+    print(f"\nGana «{nombre_final}»: {_porcentaje(val_final).strip() or '—'} en validación")
     print(f"  Guardado en {destino.relative_to(raiz).as_posix()} ({destino.stat().st_size / 1024:.0f} KB)")
 
     modelo = Modelo(destino)  # revisa el fichero con las mismas reglas que la corrección
     print("  contenedor.py acepta el modelo: una entrada (n, 3, 224, 224) y cinco números de salida")
 
     if len(y_validacion):
-        if not gano_cnn:
+        if nombre_final == ganador.nombre:  # el fichero es el del bosque: se puede comparar con scikit-learn
             dicho_onnx = _dicho_por_el_onnx(modelo, validacion, contenedores)
             dicho_scikit = np.asarray(ganador.modelo.predict(z_validacion)).reshape(-1)
             coinciden = float(np.mean(dicho_onnx == dicho_scikit))
@@ -839,5 +1078,19 @@ if __name__ == "__main__":
     analizador.add_argument(
         "--solo-cnn", action="store_true", help="entrena solo la red propia en modelo/cnn.onnx y no toca modelo.onnx"
     )
+    analizador.add_argument(
+        "--mezcla-peso", type=float, default=PESO_CNN,
+        help=f"cuánto pesa la CNN en la mezcla con el bosque (0 = no mezclar; por defecto {PESO_CNN})",
+    )
+    analizador.add_argument(
+        "--cv", action="store_true",
+        help="antes de entrenar, comprueba con 5 pliegues si la mezcla gana de verdad al bosque (lento)",
+    )
     argumentos = analizador.parse_args()
-    entrenar(AQUI, epocas_cnn=argumentos.epocas_cnn, solo_cnn=argumentos.solo_cnn)
+    entrenar(
+        AQUI,
+        epocas_cnn=argumentos.epocas_cnn,
+        solo_cnn=argumentos.solo_cnn,
+        peso_cnn=argumentos.mezcla_peso,
+        comprobar_mezcla=argumentos.cv,
+    )

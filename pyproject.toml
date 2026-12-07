@@ -9,5 +9,16 @@ dependencies = [
     "onnx>=1.17",
     "onnxruntime>=1.20",
     "scikit-learn>=1.5",
-    "torch>=2.15.0",
+    "torch>=2.14",
 ]
+
+# La red propia se entrena en la GPU (RTX 5060 Ti, driver CUDA 13.x). El índice de PyPI solo trae
+# torch_cpu, así que torch se pide al índice de CUDA de PyTorch: el wheel +cu130 corre igual en CPU
+# cuando no hay GPU, y así `uv sync` deja el mismo entorno en cualquier ordenador.
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
