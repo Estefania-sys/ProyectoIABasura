@@ -22,6 +22,7 @@ Todo se entrena desde cero y con tus fotos: no hay rutas de nadie escritas aquí
 from __future__ import annotations
 
 import sys
+import tempfile
 import time
 import warnings
 from dataclasses import dataclass
@@ -47,6 +48,7 @@ from contenedor import CONTENEDORES, LADO, Modelo, TrabajoMalEscrito, fotos_de, 
 AQUI = Path(__file__).parent
 SEMILLA = 7
 AUMENTOS = 4  # copias retocadas por foto de entrenamiento
+EPOCAS_CNN = 30  # épocas de la red propia (cnn.py); con 0 no se entrena
 OPSET = 17
 REJILLAS = (("8", 28), ("4", 56), ("2", 112))  # 8x8, 4x4 y 2x2 cuadros de 224 / lado
 SUAVE = 1e-3
@@ -662,11 +664,62 @@ def pruebas_de_robustez(modelo: Modelo, validacion: np.ndarray, y: np.ndarray, c
 
 
 # --------------------------------------------------------------------------------------------------
+# La red propia: una CNN pequeña, desde cero, que aprende de las fotos y no de los rasgos.
+# --------------------------------------------------------------------------------------------------
+
+
+def red_propia(
+    raiz: Path,
+    fotos: np.ndarray,
+    y_fotos: np.ndarray,
+    validacion: np.ndarray,
+    y_validacion: np.ndarray,
+    contenedores: tuple[str, ...],
+    epocas: int = EPOCAS_CNN,
+) -> tuple[Path, float]:
+    """Entrena la CNN desde cero, con aumentos al vuelo, y devuelve su .onnx y su acierto en validación."""
+    import cnn
+
+    print(f"\nEntrenando la red propia (CNN) desde cero, {epocas} épocas de {len(fotos)} fotos…")
+    azar = np.random.default_rng(SEMILLA + 1)
+
+    def retocar(foto: np.ndarray) -> np.ndarray:
+        return aumentar(foto, azar)
+
+    def cada_epoca(fila: dict) -> None:
+        val = "—" if np.isnan(fila["valida"]) else f"{fila['valida']:5.0%}"
+        print(
+            f"  · época {fila['epoca']:>2}: entrena {fila['entrena']:5.0%} · valida {val}"
+            f" · {fila['segundos']:4.1f} s"
+        )
+
+    estado = cnn.entrenar(
+        fotos,
+        y_fotos,
+        validacion,
+        y_validacion,
+        contenedores,
+        CONTENEDORES,
+        aumentar=retocar,
+        epocas=epocas,
+        semilla=SEMILLA,
+        checkpoint=Path(tempfile.gettempdir()) / "ia-basura-cnn.pt",
+        cada_epoca=cada_epoca,
+    )
+    destino = cnn.exportar(estado.red, raiz / "modelo" / "cnn.onnx")
+    modelo = Modelo(destino)
+    dicho = _dicho_por_el_onnx(modelo, validacion, contenedores) if len(y_validacion) else np.empty(0, np.int64)
+    acierto = _acierto(dicho, y_validacion)
+    print(f"  Red propia exportada ({destino.stat().st_size / 1024:.0f} KB): {_porcentaje(acierto).strip() or '—'} en validación")
+    return destino, acierto
+
+
+# --------------------------------------------------------------------------------------------------
 # El recorrido entero.
 # --------------------------------------------------------------------------------------------------
 
 
-def entrenar(raiz: Path) -> Path:
+def entrenar(raiz: Path, epocas_cnn: int = EPOCAS_CNN, solo_cnn: bool = False) -> Path:
     try:
         trabajo = leer_trabajo(raiz / "trabajo.toml")
     except TrabajoMalEscrito as error:
@@ -684,6 +737,18 @@ def entrenar(raiz: Path) -> Path:
     escasas = [c for c, n in zip(contenedores, cuentas) if n < 10]
     if escasas:
         print(f"  Aviso: pocas fotos de {', '.join(escasas)}: con menos de 10 la comparación es ruidosa.")
+
+    if solo_cnn:  # prueba de humo: solo la red propia, sin tocar modelo/modelo.onnx
+        destino, _ = red_propia(raiz, fotos, y_fotos, validacion, y_validacion, contenedores, epocas_cnn)
+        modelo = Modelo(destino)
+        print("  contenedor.py acepta la red propia: una entrada (n, 3, 224, 224) y cinco números de salida")
+        if len(y_validacion):
+            pruebas_de_robustez(modelo, validacion, y_validacion, contenedores)
+        inicio = time.perf_counter()
+        for _ in range(10):
+            modelo.puntuaciones(validacion[:1] if len(validacion) else fotos[:1])
+        print(f"\n  Tarda {(time.perf_counter() - inicio) / 10 * 1000:.0f} ms por foto")
+        return destino
 
     print("\nSacando características con onnxruntime (el mismo grafo que irá dentro del modelo)…")
     sesion = sesion_de(modelo_de_rasgos())
@@ -725,19 +790,32 @@ def entrenar(raiz: Path) -> Path:
     cabeza = cabeza_de(ganador.nombre, ganador.modelo, z_entrenamiento, y_entrenamiento, clases)
     destino = escribir_modelo(raiz / "modelo" / "modelo.onnx", media, desviacion, cabeza, clases, contenedores)
 
-    print(f"Gana «{ganador.nombre}»: {_porcentaje(ganador.val).strip() or '—'} en validación")
+    nombre_final, val_final, gano_cnn = ganador.nombre, ganador.val, False
+    if epocas_cnn:
+        destino_cnn, acierto_cnn = red_propia(
+            raiz, fotos, y_fotos, validacion, y_validacion, contenedores, epocas_cnn
+        )
+        if np.nan_to_num(acierto_cnn, nan=-1.0) > np.nan_to_num(ganador.val, nan=-1.0):
+            destino.write_bytes(destino_cnn.read_bytes())
+            destino_cnn.unlink(missing_ok=True)
+            nombre_final, val_final, gano_cnn = "red propia (CNN)", acierto_cnn, True
+        else:
+            destino_cnn.unlink(missing_ok=True)  # se queda el de los rasgos: no dejamos ficheros de más
+
+    print(f"Gana «{nombre_final}»: {_porcentaje(val_final).strip() or '—'} en validación")
     print(f"  Guardado en {destino.relative_to(raiz).as_posix()} ({destino.stat().st_size / 1024:.0f} KB)")
 
     modelo = Modelo(destino)  # revisa el fichero con las mismas reglas que la corrección
     print("  contenedor.py acepta el modelo: una entrada (n, 3, 224, 224) y cinco números de salida")
 
     if len(y_validacion):
-        dicho_onnx = _dicho_por_el_onnx(modelo, validacion, contenedores)
-        dicho_scikit = np.asarray(ganador.modelo.predict(z_validacion)).reshape(-1)
-        coinciden = float(np.mean(dicho_onnx == dicho_scikit))
-        print(f"  El ONNX dice lo mismo que scikit-learn en {coinciden:.0%} de las fotos de validación")
-        if coinciden < 1.0:
-            print("  ! Ojo: alguna diferencia viene del redondeo de los números, revísala antes de entregar.")
+        if not gano_cnn:
+            dicho_onnx = _dicho_por_el_onnx(modelo, validacion, contenedores)
+            dicho_scikit = np.asarray(ganador.modelo.predict(z_validacion)).reshape(-1)
+            coinciden = float(np.mean(dicho_onnx == dicho_scikit))
+            print(f"  El ONNX dice lo mismo que scikit-learn en {coinciden:.0%} de las fotos de validación")
+            if coinciden < 1.0:
+                print("  ! Ojo: alguna diferencia viene del redondeo de los números, revísala antes de entregar.")
         pruebas_de_robustez(modelo, validacion, y_validacion, contenedores)
 
     inicio = time.perf_counter()
@@ -752,4 +830,14 @@ def entrenar(raiz: Path) -> Path:
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="replace")  # una consola de Windows sin UTF-8 no rompe por un ·
-    entrenar(AQUI)
+    import argparse
+
+    analizador = argparse.ArgumentParser(description="Entrena el modelo de «¿A qué contenedor va esto?»")
+    analizador.add_argument(
+        "--epocas-cnn", type=int, default=EPOCAS_CNN, help=f"épocas de la red propia (0 = no entrenarla; por defecto {EPOCAS_CNN})"
+    )
+    analizador.add_argument(
+        "--solo-cnn", action="store_true", help="entrena solo la red propia en modelo/cnn.onnx y no toca modelo.onnx"
+    )
+    argumentos = analizador.parse_args()
+    entrenar(AQUI, epocas_cnn=argumentos.epocas_cnn, solo_cnn=argumentos.solo_cnn)
