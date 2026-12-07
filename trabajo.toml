@@ -14,5 +14,5 @@ nota = "formato jpg"                 # una sola línea, si hace falta algo más 
 
 # De dónde salen tus fotos de fotos/ y validacion/.
 [mis_fotos]
-origen = "propias"        # "propias", "publicas" o "mezcla"
-fuentes = []              # si usas fotos que no son tuyas: ["dirección de donde salen — licencia", ...]
+origen = "mezcla"         # "propias", "publicas" o "mezcla"
+fuentes = ["Wikimedia Commons — CC BY, CC BY-SA, CC0 y dominio público"]  # si usas fotos que no son tuyas: ["dirección de donde salen — licencia", ...]

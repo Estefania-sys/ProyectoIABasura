@@ -53,6 +53,9 @@ from contenedor import CONTENEDORES, LADO, Modelo, TrabajoMalEscrito, fotos_de, 
 AQUI = Path(__file__).parent
 SEMILLA = 7
 AUMENTOS = 4  # copias retocadas por foto de entrenamiento
+# Lo que hace `aumentar`: lo decidió la prueba de aumentos (3 particiones de 5 pliegues sobre fotos/).
+# Rotación + traslación + espejo dan 64,2 % en fotos tal cual; sin aumentos, 59,7 %; con luz, 62,7 %.
+GRUPOS_DE_AUMENTO = ("rotacion", "traslacion", "espejo")
 EPOCAS_CNN = 60  # épocas de la red propia (cnn.py); con 0 no se entrena
 PESO_CNN = 0.3  # cuánto pesa la red propia en la mezcla con el bosque (el resto lo pone el bosque)
 OPSET = 17
@@ -194,32 +197,43 @@ def rasgos_de(sesion: onnxruntime.InferenceSession, fotos: np.ndarray, lote: int
 # --------------------------------------------------------------------------------------------------
 
 
-def aumentar(foto: np.ndarray, azar: np.random.Generator) -> np.ndarray:
-    """Una copia retocada de la foto: recorte con zoom, algo de giro y espejo, y otra luz."""
+def aumentar(foto: np.ndarray, azar: np.random.Generator, grupos: tuple[str, ...] = GRUPOS_DE_AUMENTO) -> np.ndarray:
+    """Una copia retocada de la foto con los aumentos de `grupos`.
+
+    Los cuatro son los que separan unas fotos de otras sin cambiar el residuo: girar (rotacion), mover
+    (traslacion), la foto del espejo (espejo) y otra luz (luz: gamma, brillo, tono, ruido y algo de
+    desenfoque). Qué combinación se usa lo decidió la prueba de aumentos, no el gusto: 3 particiones de 5
+    pliegues sobre fotos/ con fotos tal cual fuera de su pliegue dieron 64,2 % con rotación + traslación +
+    espejo, 63,1 % con solo traslación, 62,7 % con luz y 59,7 % sin aumentos.
+    """
     pixeles = np.clip(np.transpose(foto, (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
     imagen = Image.fromarray(pixeles)
+    relleno = tuple(int(v) for v in np.asarray(imagen).reshape(-1, 3).mean(axis=0))
 
-    lado = int(round(LADO * float(azar.uniform(0.72, 1.0))))
-    arriba = int(azar.integers(0, LADO - lado + 1))
-    izquierda = int(azar.integers(0, LADO - lado + 1))
-    imagen = imagen.crop((izquierda, arriba, izquierda + lado, arriba + lado))
-    imagen = imagen.resize((LADO, LADO), Image.BILINEAR)
-    if azar.random() < 0.6:
-        relleno = tuple(int(v) for v in np.asarray(imagen).reshape(-1, 3).mean(axis=0))
+    if "traslacion" in grupos:  # mover el residuo del centro, como cuando se encuadra deprisa
+        cuanto = 0.12 * LADO
+        eje_x = float(azar.uniform(-cuanto, cuanto))
+        eje_y = float(azar.uniform(-cuanto, cuanto))
+        imagen = imagen.transform(
+            (LADO, LADO), Image.AFFINE, (1.0, 0.0, -eje_x, 0.0, 1.0, -eje_y),
+            resample=Image.BILINEAR, fillcolor=relleno,
+        )
+    if "rotacion" in grupos:  # el móvil torcido
         imagen = imagen.rotate(float(azar.uniform(-12.0, 12.0)), resample=Image.BILINEAR, fillcolor=relleno)
-    if azar.random() < 0.5:
+    if "espejo" in grupos and azar.random() < 0.5:
         imagen = ImageOps.mirror(imagen)
 
     copia = np.asarray(imagen, np.float32) / 255.0
-    copia = copia ** float(azar.uniform(0.75, 1.35))  # luz de ventana o lámpara
-    copia = copia * float(azar.uniform(0.80, 1.20))  # más claro o más oscuro
-    copia = copia * azar.uniform(0.94, 1.06, size=(1, 1, 3)).astype(np.float32)  # luz cálida o fría
-    copia = copia + azar.normal(0.0, float(azar.uniform(0.0, 0.02)), size=copia.shape).astype(np.float32)
-    copia = np.clip(copia, 0.0, 1.0)
-    if azar.random() < 0.25:  # foto movida o con poca luz
-        radio = float(azar.uniform(0.4, 1.2))
-        suave = Image.fromarray((copia * 255.0).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radio))
-        copia = np.asarray(suave, np.float32) / 255.0
+    if "luz" in grupos:
+        copia = copia ** float(azar.uniform(0.75, 1.35))  # luz de ventana o lámpara
+        copia = copia * float(azar.uniform(0.80, 1.20))  # más claro o más oscuro
+        copia = copia * azar.uniform(0.94, 1.06, size=(1, 1, 3)).astype(np.float32)  # luz cálida o fría
+        copia = copia + azar.normal(0.0, float(azar.uniform(0.0, 0.02)), size=copia.shape).astype(np.float32)
+        copia = np.clip(copia, 0.0, 1.0)
+        if azar.random() < 0.25:  # foto movida o con poca luz
+            radio = float(azar.uniform(0.4, 1.2))
+            suave = Image.fromarray((copia * 255.0).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radio))
+            copia = np.asarray(suave, np.float32) / 255.0
     return np.transpose(copia, (2, 0, 1)).astype(np.float32)
 
 
@@ -853,11 +867,11 @@ def validacion_cruzada(
     peso_cnn: float = PESO_CNN,
     pliegues: int = 5,
 ) -> dict[str, float]:
-    """5 pliegues sobre `fotos/`: bosque, CNN y mezcla, cada foto medida fuera de su pliegue.
+    """5 pliegues sobre `fotos/`: bosque, potenciado, CNN y mezcla, cada foto medida fuera de su pliegue.
 
-    Es la forma honesta de saber si la mezcla gana de verdad: `validacion/` solo tiene 40 fotos y con
-    ellas se elige, así que un 75 % puede ser casualidad. Aquí se entrena 5 veces con 4/5 y se mide con el
-    quinto, que esa vez no se ha visto. La CNN se entrena 5 veces (con GPU, minutos).
+    Es la forma honesta de saber qué se puede entregar: `validacion/` solo tiene 40 fotos y con ellas se
+    elige, así que un 75 % puede ser casualidad. Aquí se entrena 5 veces con 4/5 y se mide con el quinto,
+    que esa vez no se ha visto. La CNN se entrena 5 veces (con GPU, minutos).
     """
     import cnn
 
@@ -874,6 +888,7 @@ def validacion_cruzada(
     filas_todas = np.tile(y, AUMENTOS + 1)
 
     p_bosque = np.zeros((len(y), clases), np.float32)
+    p_potenciado = np.zeros((len(y), clases), np.float32)
     p_cnn = np.zeros((len(y), clases), np.float32)
     reparto = StratifiedKFold(n_splits=pliegues, shuffle=True, random_state=SEMILLA)
     with tempfile.TemporaryDirectory() as temporal:
@@ -886,6 +901,10 @@ def validacion_cruzada(
             bosque.fit((crudos[filas] - media) / desviacion, filas_todas[filas])
             p_bosque[fuera] = bosque.predict_proba((limpio[fuera] - media) / desviacion)
 
+            potenciado = GradientBoostingClassifier(n_estimators=120, max_depth=3, random_state=SEMILLA)
+            potenciado.fit((crudos[filas] - media) / desviacion, filas_todas[filas])
+            p_potenciado[fuera] = potenciado.predict_proba((limpio[fuera] - media) / desviacion)
+
             azar_cnn = np.random.default_rng(SEMILLA + 1 + numero)
             estado = cnn.entrenar(
                 fotos[dentro], y[dentro], fotos[fuera], y[fuera], contenedores, CONTENEDORES,
@@ -893,13 +912,16 @@ def validacion_cruzada(
             )
             p_cnn[fuera] = _probabilidades_de_la_red(estado.red, fotos[fuera], ruta)
             print(f"  · pliegue {numero} de {pliegues}: bosque {_porcentaje(_acierto(p_bosque[fuera].argmax(1), y[fuera]))}"
+                  f" · potenciado {_porcentaje(_acierto(p_potenciado[fuera].argmax(1), y[fuera]))}"
                   f" · CNN {_porcentaje(_acierto(p_cnn[fuera].argmax(1), y[fuera]))}")
 
     dicho_bosque = p_bosque.argmax(axis=1)
+    dicho_potenciado = p_potenciado.argmax(axis=1)
     dicho_cnn = p_cnn.argmax(axis=1)
     dicho_mezcla = ((1.0 - peso_cnn) * p_bosque + peso_cnn * p_cnn).argmax(axis=1)
     resultado = {
         "bosque": _acierto(dicho_bosque, y),
+        "potenciado": _acierto(dicho_potenciado, y),
         "cnn": _acierto(dicho_cnn, y),
         "mezcla": _acierto(dicho_mezcla, y),
     }
@@ -913,6 +935,15 @@ def validacion_cruzada(
         print("  ✓ la mezcla se sostiene fuera de validacion/: se puede entregar")
     else:
         print("  ✗ la mezcla NO se sostiene fuera de validacion/: mejor no entregarla")
+
+    # Lo que se puede entregar de verdad: el bosque, el potenciado o la mezcla. La CNN sola no cuenta.
+    entregables = {nombre: resultado[nombre] for nombre in ("bosque", "potenciado", "mezcla")}
+    gana = max(entregables, key=lambda nombre: entregables[nombre])
+    print(f"  fuera de pliegue gana «{gana}» ({entregables[gana]:.1%}): hay que entregar eso")
+    if gana == "potenciado":
+        print("  ✓ el potenciado gana fuera de validacion/: se entrega él")
+    else:
+        print("  → el potenciado NO gana fuera de pliegue: se entrega la mezcla bosque+CNN")
     return resultado
 
 
