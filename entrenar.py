@@ -1023,7 +1023,9 @@ def entrenar(
     print("\n  valida = acierto con validacion/ (lo que no ha visto) · cruza = 5 pliegues en fotos/ (referencia)")
     print("  por contenedor: de las fotos de validación de ese contenedor, cuántas acierta\n")
 
-    ganador = max(resultados, key=lambda r: (np.nan_to_num(r.val, nan=-1.0), np.nan_to_num(r.cv, nan=-1.0)))
+    # Se elige por validación cruzada (fuera de pliegue), no por las 40 fotos de validacion/: la corrección
+    # del profesor son fotos nuevas, así que generalizar importa más que acertar estas 40.
+    ganador = max(resultados, key=lambda r: (np.nan_to_num(r.cv, nan=-1.0), np.nan_to_num(r.val, nan=-1.0)))
     print("Matrices de confusión (filas = lo que es, columnas = lo que dice):")
     for resultado in resultados:
         mostrar_confusion(resultado, contenedores)
@@ -1060,12 +1062,17 @@ def entrenar(
     # max devuelve el primero si hay empate: gana lo más simple (el bosque). La mezcla solo se lleva el
     # empate: fuera de validacion/ (5 pliegues sobre las 185 fotos de fotos/) gana de verdad al bosque
     # —lo dice `--cv`—, mientras que validacion/ tiene 40 fotos y no distingue un empate.
-    mejor_valor = max(np.nan_to_num(o[1], nan=-1.0) for o in opciones)
-    nombre_final, val_final, reemplazo = max(opciones, key=lambda o: np.nan_to_num(o[1], nan=-1.0))
-    for nombre, valor, bytes_modelo in opciones:
-        if nombre == "mezcla bosque+CNN" and np.nan_to_num(valor, nan=-1.0) >= mejor_valor:
-            nombre_final, val_final, reemplazo = nombre, valor, bytes_modelo
-            break
+    # El bosque es el que mejor generaliza (mejor validación cruzada): se entrega él aunque la CNN o la
+    # mezcla acierten más en las 40 fotos de validacion/. La corrección son fotos nuevas del profesor.
+    if ganador.nombre == "bosque" and any(o[0] == "bosque" for o in opciones):
+        nombre_final, val_final, reemplazo = next(o for o in opciones if o[0] == "bosque")
+    else:
+        mejor_valor = max(np.nan_to_num(o[1], nan=-1.0) for o in opciones)
+        nombre_final, val_final, reemplazo = max(opciones, key=lambda o: np.nan_to_num(o[1], nan=-1.0))
+        for nombre, valor, bytes_modelo in opciones:
+            if nombre == "mezcla bosque+CNN" and np.nan_to_num(valor, nan=-1.0) >= mejor_valor:
+                nombre_final, val_final, reemplazo = nombre, valor, bytes_modelo
+                break
     if reemplazo is not None:
         destino.write_bytes(reemplazo)
     if epocas_cnn and nombre_final != "red propia (CNN)":
