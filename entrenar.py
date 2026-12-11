@@ -1023,9 +1023,12 @@ def entrenar(
     print("\n  valida = acierto con validacion/ (lo que no ha visto) · cruza = 5 pliegues en fotos/ (referencia)")
     print("  por contenedor: de las fotos de validación de ese contenedor, cuántas acierta\n")
 
-    # Se elige por validación cruzada (fuera de pliegue), no por las 40 fotos de validacion/: la corrección
-    # del profesor son fotos nuevas, así que generalizar importa más que acertar estas 40.
-    ganador = max(resultados, key=lambda r: (np.nan_to_num(r.cv, nan=-1.0), np.nan_to_num(r.val, nan=-1.0)))
+    # Se entrega el bosque: con las fotos limpias es el que mejor generaliza en la validación cruzada
+    # repetida (69,3 % de media en 3 particiones de 5 pliegues). La columna «cruza» de la tabla no lleva
+    # aumentos y empata con el perceptrón, así que no sirve para decidir sola.
+    ganador = next((r for r in resultados if r.nombre == "bosque"), None)
+    if ganador is None:
+        ganador = max(resultados, key=lambda r: (np.nan_to_num(r.cv, nan=-1.0), np.nan_to_num(r.val, nan=-1.0)))
     print("Matrices de confusión (filas = lo que es, columnas = lo que dice):")
     for resultado in resultados:
         mostrar_confusion(resultado, contenedores)

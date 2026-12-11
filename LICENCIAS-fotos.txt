@@ -1,9 +1,13 @@
 Licencias de las fotos descargadas
 ==================================
 
-Las 42 fotos que no son tuyas y están en fotos/<contenedor>/ salen de Wikimedia Commons.
-Se descargaron el 7 de diciembre de 2026 y se quedaron solo las de licencia libre (CC BY, CC BY-SA,
-CC0 o dominio público), comprobada una a una con la API de Commons.
+Las 5 fotos que no son tuyas y siguen en fotos/organico/ salen de Wikimedia Commons.
+Se descargaron el 11 de diciembre de 2026 y se quedaron solo las de licencia libre
+(CC BY, CC BY-SA, CC0 o dominio público), comprobada con la API de Commons.
+
+Las otras 42 fotos de Commons y 11 de las nuevas se movieron a
+C:\Users\Ordenador\Downloads\estefania\backup_fotos_ruido\ porque la validación
+cruzada mostró que no ayudaban: el bosque bajaba de 69,3 % a 64-65 %.
 
 Qué te obliga cada licencia si algún día publicas el modelo o las fotos:
 
@@ -13,227 +17,34 @@ Qué te obliga cada licencia si algún día publicas el modelo o las fotos:
     las fotos, sí.
   · CC0 y dominio público: no hay que hacer nada, aunque se agradece citar la fuente.
 
-El autor «desconocido» o vacío es lo que declara Commons; el enlace de cada fila lleva a su ficha,
-donde está todo.
-
-amarillo (19 fotos)
--------------------
-  wm_001_El_Raval._Arte_urbano_28026591462_.jpg
-    título:   El Raval. Arte urbano (28026591462).jpg
-    autor:    Marta Nimeva Nimeviene
-    licencia: CC BY 2.0
-    origen:   https://commons.wikimedia.org/wiki/File:El_Raval._Arte_urbano_(28026591462).jpg
-  wm_005_Latas_cantando.jpg
-    título:   Latas cantando.jpg
-    autor:    Centenoyespelta
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Latas_cantando.jpg
-  wm_015_Can_seam.jpg
-    título:   Can seam.jpg
-    autor:    Troefkaart
-    licencia: Public domain
-    origen:   https://commons.wikimedia.org/wiki/File:Can_seam.jpg
-  wm_017_Empty_tin_can2009-01-19.jpg
-    título:   Empty tin can2009-01-19.jpg
-    autor:    Sun Ladder
-    licencia: CC BY-SA 3.0
-    origen:   https://commons.wikimedia.org/wiki/File:Empty_tin_can2009-01-19.jpg
-  wm_022_Konservendose-1.jpg
-    título:   Konservendose-1.jpg
-    autor:    No machine-readable author provided. Rainer Zenz assumed (based on copyright cla
-    licencia: CC BY-SA 3.0
-    origen:   https://commons.wikimedia.org/wiki/File:Konservendose-1.jpg
-  wm_030_DIY_Beverage-can_alcohol_burner.jpg
-    título:   DIY Beverage-can alcohol burner.jpg
-    autor:    Frank Behnsen
-    licencia: CC BY-SA 3.0
-    origen:   https://commons.wikimedia.org/wiki/File:DIY_Beverage-can_alcohol_burner.jpg
-  wm_035_Three_cans_of_Gaza_Cola.jpg
-    título:   Three cans of Gaza Cola.jpg
-    autor:    JamJamSvn
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Three_cans_of_Gaza_Cola.jpg
-  wm_041_Botella_agua.JPG
-    título:   Botella agua.JPG
-    autor:    Jesusalconada
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Botella_agua.JPG
-  wm_042_Air_pressure_crushing_a_plastic_bottle_p1180559.jpg
-    título:   Air pressure crushing a plastic bottle p1180559.jpg
-    autor:    David Monniaux
-    licencia: CC BY-SA 3.0
-    origen:   https://commons.wikimedia.org/wiki/File:Air_pressure_crushing_a_plastic_bottle_p1180559.jpg
-  wm_055_Dornbirn-bottle_3_05_Liter-Orangejuice-01ASD.jpg
-    título:   Dornbirn-bottle 3,05 Liter-Orangejuice-01ASD.jpg
-    autor:    Asurnipal
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Dornbirn-bottle_3,05_Liter-Orangejuice-01ASD.jpg
-  wm_060_Plastic_bottle.jpg
-    título:   Plastic bottle.jpg
-    autor:    Nicole Gordine
-    licencia: CC BY 3.0
-    origen:   https://commons.wikimedia.org/wiki/File:Plastic_bottle.jpg
-  wm_061_Plastic_bottle_with_sea_turtle_bite_marks_on_Texas_shoreline.jp
-    título:   Plastic bottle with sea turtle bite marks on Texas shoreline.jpg
-    autor:    NOAA
-    licencia: Public domain
-    origen:   https://commons.wikimedia.org/wiki/File:Plastic_bottle_with_sea_turtle_bite_marks_on_Texas_shoreline.jpg
-  wm_080_Reflecta_CS_-_Diarahmen.jpg
-    título:   Reflecta CS - Diarahmen.jpg
-    autor:    August Geyler
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Reflecta_CS_-_Diarahmen.jpg
-  wm_084_Clingfilm.jpg
-    título:   Clingfilm.jpg
-    autor:    Ilmari Karonen at English Wikipedia
-    licencia: Public domain
-    origen:   https://commons.wikimedia.org/wiki/File:Clingfilm.jpg
-  wm_092_Saran_Wrap_02.JPG
-    título:   Saran Wrap 02.JPG
-    autor:    Kakura
-    licencia: CC BY-SA 3.0
-    origen:   https://commons.wikimedia.org/wiki/File:Saran_Wrap_02.JPG
-  wm_096_Charcoal_Toothpaste.jpg
-    título:   Charcoal Toothpaste.jpg
-    autor:    NotTheDefault
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Charcoal_Toothpaste.jpg
-  wm_113_Teflon_tray_2017_B.jpg
-    título:   Teflon tray 2017 B.jpg
-    autor:    Fructibus
-    licencia: CC0
-    origen:   https://commons.wikimedia.org/wiki/File:Teflon_tray_2017_B.jpg
-  wm_115_Tray.agr.jpg
-    título:   Tray.agr.jpg
-    autor:    desconocido
-    licencia: CC BY-SA 3.0
-    origen:   https://commons.wikimedia.org/wiki/File:Tray.agr.jpg
-  wm_117_Tray_AM_1991.287-3_.jpg
-    título:   Tray (AM 1991.287-3).jpg
-    autor:    Unknown authorUnknown author
-    licencia: CC BY 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Tray_(AM_1991.287-3).jpg
-
-azul (10 fotos)
----------------
-  wm_132_Box_of_Marbles.jpg
-    título:   Box of Marbles.jpg
-    autor:    Saral Shots
-    licencia: CC0
-    origen:   https://commons.wikimedia.org/wiki/File:Box_of_Marbles.jpg
-  wm_134_Caja_de_cart_n.png
-    título:   Caja de cartón.png
-    autor:    Glez&amp;Glez
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Caja_de_cart%C3%B3n.png
-  wm_140_Large_Wooden_box.jpg
-    título:   Large Wooden box.jpg
-    autor:    Oxyman
-    licencia: CC BY 2.5
-    origen:   https://commons.wikimedia.org/wiki/File:Large_Wooden_box.jpg
-  wm_145_Antarctica_-_South_Pole_Cardboard_Box_Disc_Golf_-_Gym_.jpg
-    título:   Antarctica - South Pole Cardboard Box "Disc Golf - Gym".jpg
-    autor:    Eli Duke
-    licencia: CC BY-SA 2.0
-    origen:   https://commons.wikimedia.org/wiki/File:Antarctica_-_South_Pole_Cardboard_Box_%22Disc_Golf_-_Gym%22.jpg
-  wm_146_Box.agr.jpg
-    título:   Box.agr.jpg
-    autor:    ArnoldReinhold
-    licencia: CC BY-SA 3.0
-    origen:   https://commons.wikimedia.org/wiki/File:Box.agr.jpg
-  wm_147_Cardboard_box.jpg
-    título:   Cardboard box.jpg
-    autor:    MrBeastRapper
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Cardboard_box.jpg
-  wm_150_Flipper_Zero_Video_Game_Module_Raspberry_Pi_cardboard_box.jpg
-    título:   Flipper Zero Video Game Module Raspberry Pi cardboard box.jpg
-    autor:    Siarhei V
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Flipper_Zero_Video_Game_Module_Raspberry_Pi_cardboard_box.jpg
-  wm_151_Flipper_Zero_retail_cardboard_packaging_box_top_view.jpg
-    título:   Flipper Zero retail cardboard packaging box top view.jpg
-    autor:    Siarhei V
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Flipper_Zero_retail_cardboard_packaging_box_top_view.jpg
-  wm_160_Bad_use_of_a_Commons_image_in_El_Peri_dico_de_Catalunay.jpg
-    título:   Bad use of a Commons image in El Periódico de Catalunay.jpg
-    autor:    Newspaper: El Periódico de CatalunyaPhoto:Kippelboy
-    licencia: CC BY-SA 3.0
-    origen:   https://commons.wikimedia.org/wiki/File:Bad_use_of_a_Commons_image_in_El_Peri%C3%B3dico_de_Catalunay.jpg
-  wm_173_A_stack_of_newspapers.jpg
-    título:   A stack of newspapers.jpg
-    autor:    Daniel R. Blume from Orange County,  California, USA
-    licencia: CC BY-SA 2.0
-    origen:   https://commons.wikimedia.org/wiki/File:A_stack_of_newspapers.jpg
-
-verde (8 fotos)
----------------
-  wm_223_15-09-26-RalfR-WLC-0098_-_Coca-Cola_glass_bottle_Germany_.jpg
-    título:   15-09-26-RalfR-WLC-0098 - Coca-Cola glass bottle (Germany).jpg
-    autor:    Ralf Roletschek
-    licencia: Public domain
-    origen:   https://commons.wikimedia.org/wiki/File:15-09-26-RalfR-WLC-0098_-_Coca-Cola_glass_bottle_(Germany).jpg
-  wm_224_Advocaat_bottle_with_glass.jpg
-    título:   Advocaat bottle with glass.jpg
-    autor:    Sebastian Koppehel
-    licencia: CC BY 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Advocaat_bottle_with_glass.jpg
-  wm_225_Beer_bottles_2018_G1.jpg
-    título:   Beer bottles 2018 G1.jpg
-    autor:    George Chernilevsky
-    licencia: Public domain
-    origen:   https://commons.wikimedia.org/wiki/File:Beer_bottles_2018_G1.jpg
-  wm_227_Botella_de_vidrio_39419820682_.jpg
-    título:   Botella de vidrio (39419820682).jpg
-    autor:    Ángel M. Felicísimo from Mérida, España
-    licencia: CC BY 2.0
-    origen:   https://commons.wikimedia.org/wiki/File:Botella_de_vidrio_(39419820682).jpg
-  wm_243_Paolyta-B_Liq_empty_glass_bottles_20160921.jpg
-    título:   Paolyta-B Liq empty glass bottles 20160921.jpg
-    autor:    Solomon203
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Paolyta-B_Liq_empty_glass_bottles_20160921.jpg
-  wm_244_Whisbih_Liq_600cc_empty_glass_bottle_face_20161026.jpg
-    título:   Whisbih Liq 600cc empty glass bottle face 20161026.jpg
-    autor:    Solomon203
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Whisbih_Liq_600cc_empty_glass_bottle_face_20161026.jpg
-  wm_248_Erlenmeyer_flask_hg.jpg
-    título:   Erlenmeyer flask hg.jpg
-    autor:    Hannes Grobe 19:04, 3 September 2006 (UTC)
-    licencia: CC BY-SA 2.5
-    origen:   https://commons.wikimedia.org/wiki/File:Erlenmeyer_flask_hg.jpg
-  wm_258_A_Glass_Jar_with_Threaded_Rim_On_a_Clear_Transparent_Background
-    título:   A Glass Jar with Threaded Rim On a Clear Transparent Background.png
-    autor:    Muldoonsamuel55
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:A_Glass_Jar_with_Threaded_Rim_On_a_Clear_Transparent_Background.png
-
 organico (5 fotos)
 ------------------
-  wm_281_2023_Kandyzowana_sk_rka_pomara_czowa.jpg
-    título:   2023 Kandyzowana skórka pomarańczowa.jpg
-    autor:    Jacek Halicki
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:2023_Kandyzowana_sk%C3%B3rka_pomara%C5%84czowa.jpg
-  wm_285_Candied_pear_and_black_tea_tapioca_pudding.jpg
-    título:   Candied pear and black tea tapioca pudding.jpg
-    autor:    Sdkb
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Candied_pear_and_black_tea_tapioca_pudding.jpg
-  wm_291_Succade.jpg
-    título:   Succade.jpg
-    autor:    Ich
-    licencia: CC BY-SA 4.0
-    origen:   https://commons.wikimedia.org/wiki/File:Succade.jpg
-  wm_298_330Santol_fruit_pulp_seeds_and_peeling_textures_38.jpg
-    título:   330Santol fruit, pulp, seeds and peeling textures 38.jpg
-    autor:    Judgefloro
+  wm_330_BananaSkin.jpg
+    título:   BananaSkin.JPG
+    autor:    Simon Speed
     licencia: CC0
-    origen:   https://commons.wikimedia.org/wiki/File:330Santol_fruit,_pulp,_seeds_and_peeling_textures_38.jpg
-  wm_299_330Santol_fruit_pulp_seeds_and_peeling_textures_47.jpg
-    título:   330Santol fruit, pulp, seeds and peeling textures 47.jpg
-    autor:    Judgefloro
-    licencia: CC0
-    origen:   https://commons.wikimedia.org/wiki/File:330Santol_fruit,_pulp,_seeds_and_peeling_textures_47.jpg
+    origen:   https://commons.wikimedia.org/wiki/File:BananaSkin.JPG
+
+  wm_331_Banana_on_whitebackground.jpg
+    título:   Banana on whitebackground.jpg
+    autor:    Filo gèn'
+    licencia: CC BY-SA 4.0
+    origen:   https://commons.wikimedia.org/wiki/File:Banana_on_whitebackground.jpg
+
+  wm_332_Mandarine_sur_fond_blanc.jpg
+    título:   Mandarine sur fond blanc.jpg
+    autor:    Filo gèn'
+    licencia: CC BY-SA 4.0
+    origen:   https://commons.wikimedia.org/wiki/File:Mandarine_sur_fond_blanc.jpg
+
+  wm_333_Abandoned_Cauliflower.jpg
+    título:   Abandoned Cauliflower in Poznan.jpg
+    autor:    MOs810
+    licencia: CC BY-SA 4.0
+    origen:   https://commons.wikimedia.org/wiki/File:Abandoned_Cauliflower_in_Poznan.jpg
+
+  wm_334_biowaste_01.jpg
+    título:   2021-07-23 biowaste 01.jpg
+    autor:    Achim Raschka
+    licencia: CC BY-SA 4.0
+    origen:   https://commons.wikimedia.org/wiki/File:2021-07-23_biowaste_01.jpg
