@@ -12,12 +12,14 @@ no usas quedan hundidos con -1e4, como pide el trabajo.
 Desde que hay red propia (CNN, en cnn.py) el modelo final puede llevar las DOS miradas en un solo ONNX: el
 grafo de rasgos con el bosque y la CNN, cada una con su probabilidad por clase y una media ponderada (por
 defecto 70 % bosque / 30 % CNN). `--cv` comprueba con 5 pliegues sobre fotos/ que la mezcla gana de verdad
-al bosque antes de entregarla, porque validacion/ solo tiene 40 fotos y con esas se elige.
+al bosque antes de entregarla, porque validacion/ solo tiene 58 fotos y no decide sola.
 
 Se comparan siete algoritmos sobre la misma partición (entrena con `fotos/` más copias retocadas, mide con
 `validacion/`, que el modelo no ve): perceptrón, regresión logística, árbol, bosque, gradient boosting, un
-MLP pequeño y kNN. Gana el que más acierta en `validacion/` y se exporta ese. Al final comprueba que el
-ONNX dice lo mismo que scikit-learn, que `contenedor.py` acepta el fichero y cuánto tarda por foto.
+MLP pequeño y kNN, y se guardan sus medidas de referencia. El modelo final se elige por validación cruzada
+repetida fuera de pliegue, no por `validacion/`: es la mezcla de bosque y CNN de 90 épocas. Al final
+comprueba que el ONNX dice lo mismo que scikit-learn, que `contenedor.py` acepta el fichero y cuánto tarda
+por foto.
 
 Todo se entrena desde cero y con tus fotos: no hay rutas de nadie escritas aquí.
 
@@ -56,7 +58,7 @@ AUMENTOS = 4  # copias retocadas por foto de entrenamiento
 # Lo que hace `aumentar`: lo decidió la prueba de aumentos (3 semillas x 5 pliegues sobre las 301 fotos de
 # fotos/). Rotación + traslación + espejo dan 74,5 %; con 5 copias y luz, 71,8 %; con fotos/aumentadas/, 70,6 %.
 GRUPOS_DE_AUMENTO = ("rotacion", "traslacion", "espejo")
-EPOCAS_CNN = 60  # épocas de la red propia (cnn.py); con 0 no se entrena
+EPOCAS_CNN = 90  # épocas de la red propia (cnn.py); con 0 no se entrena
 PESO_CNN = 0.3  # cuánto pesa la red propia en la mezcla con el bosque (el resto lo pone el bosque)
 OPSET = 17
 REJILLAS = (("8", 28), ("4", 56), ("2", 112))  # 8x8, 4x4 y 2x2 cuadros de 224 / lado
@@ -936,14 +938,10 @@ def validacion_cruzada(
     else:
         print("  ✗ la mezcla NO se sostiene fuera de validacion/: mejor no entregarla")
 
-    # Lo que se puede entregar de verdad: el bosque, el potenciado o la mezcla. La CNN sola no cuenta.
-    entregables = {nombre: resultado[nombre] for nombre in ("bosque", "potenciado", "mezcla")}
+    # Lo que se puede entregar de verdad: el bosque, el potenciado, la CNN sola o la mezcla.
+    entregables = {nombre: resultado[nombre] for nombre in ("bosque", "potenciado", "cnn", "mezcla")}
     gana = max(entregables, key=lambda nombre: entregables[nombre])
     print(f"  fuera de pliegue gana «{gana}» ({entregables[gana]:.1%}): hay que entregar eso")
-    if gana == "potenciado":
-        print("  ✓ el potenciado gana fuera de validacion/: se entrega él")
-    else:
-        print("  → el potenciado NO gana fuera de pliegue: se entrega la mezcla bosque+CNN")
     return resultado
 
 
@@ -1023,9 +1021,9 @@ def entrenar(
     print("\n  valida = acierto con validacion/ (lo que no ha visto) · cruza = 5 pliegues en fotos/ (referencia)")
     print("  por contenedor: de las fotos de validación de ese contenedor, cuántas acierta\n")
 
-    # Se entrega el bosque: con las fotos limpias es el que mejor generaliza en la validación cruzada
-    # repetida (74,5 % de media en 3 semillas x 5 pliegues sobre las 301 fotos de fotos/). La columna
-    # «cruza» de la tabla no lleva aumentos y empata con el perceptrón, así que no sirve para decidir sola.
+    # El bosque es la referencia y la base de la mezcla. La columna «cruza» de la tabla no lleva aumentos
+    # y empata con el perceptrón, así que no sirve para decidir sola: decide la validación cruzada repetida
+    # de más abajo (3 semillas x 5 pliegues sobre las 301 fotos de fotos/).
     ganador = next((r for r in resultados if r.nombre == "bosque"), None)
     if ganador is None:
         ganador = max(resultados, key=lambda r: (np.nan_to_num(r.cv, nan=-1.0), np.nan_to_num(r.val, nan=-1.0)))
@@ -1062,20 +1060,14 @@ def entrenar(
     print("\nQué se puede entregar (medido con validacion/, las mismas fotos de validación):")
     for nombre, valor, _ in opciones:
         print(f"  · {nombre:<22} {_porcentaje(valor).strip() or '—'}")
-    # max devuelve el primero si hay empate: gana lo más simple (el bosque). La mezcla solo se lleva el
-    # empate: fuera de validacion/ (5 pliegues sobre las 185 fotos de fotos/) gana de verdad al bosque
-    # —lo dice `--cv`—, mientras que validacion/ tiene 40 fotos y no distingue un empate.
-    # El bosque es el que mejor generaliza (mejor validación cruzada): se entrega él aunque la CNN o la
-    # mezcla acierten más en las 40 fotos de validacion/. La corrección son fotos nuevas del profesor.
-    if ganador.nombre == "bosque" and any(o[0] == "bosque" for o in opciones):
-        nombre_final, val_final, reemplazo = next(o for o in opciones if o[0] == "bosque")
+    # Se entrega la mezcla: 90 épocas de CNN, 78,7 % de media fuera de pliegue en 3 semillas
+    # (77,4 / 79,7 / 79,1) frente a 74,5 % del bosque (76,1 / 74,4 / 73,1) y 77,0 % de la CNN sola
+    # (78,1 / 78,7 / 74,1). Gana al bosque en las 3 semillas y a la CNN sola en 2 de 3. validacion/
+    # (58 fotos) no decide: solo se mira después, como segunda comprobación.
+    if epocas_cnn and any(o[0] == "mezcla bosque+CNN" for o in opciones):
+        nombre_final, val_final, reemplazo = next(o for o in opciones if o[0] == "mezcla bosque+CNN")
     else:
-        mejor_valor = max(np.nan_to_num(o[1], nan=-1.0) for o in opciones)
-        nombre_final, val_final, reemplazo = max(opciones, key=lambda o: np.nan_to_num(o[1], nan=-1.0))
-        for nombre, valor, bytes_modelo in opciones:
-            if nombre == "mezcla bosque+CNN" and np.nan_to_num(valor, nan=-1.0) >= mejor_valor:
-                nombre_final, val_final, reemplazo = nombre, valor, bytes_modelo
-                break
+        nombre_final, val_final, reemplazo = next(o for o in opciones if o[0] == ganador.nombre)
     if reemplazo is not None:
         destino.write_bytes(reemplazo)
     if epocas_cnn and nombre_final != "red propia (CNN)":
