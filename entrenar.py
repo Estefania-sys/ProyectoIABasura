@@ -53,8 +53,8 @@ from contenedor import CONTENEDORES, LADO, Modelo, TrabajoMalEscrito, fotos_de, 
 AQUI = Path(__file__).parent
 SEMILLA = 7
 AUMENTOS = 4  # copias retocadas por foto de entrenamiento
-# Lo que hace `aumentar`: lo decidió la prueba de aumentos (3 particiones de 5 pliegues sobre fotos/).
-# Rotación + traslación + espejo dan 64,2 % en fotos tal cual; sin aumentos, 59,7 %; con luz, 62,7 %.
+# Lo que hace `aumentar`: lo decidió la prueba de aumentos (3 semillas x 5 pliegues sobre las 301 fotos de
+# fotos/). Rotación + traslación + espejo dan 74,5 %; con 5 copias y luz, 71,8 %; con fotos/aumentadas/, 70,6 %.
 GRUPOS_DE_AUMENTO = ("rotacion", "traslacion", "espejo")
 EPOCAS_CNN = 60  # épocas de la red propia (cnn.py); con 0 no se entrena
 PESO_CNN = 0.3  # cuánto pesa la red propia en la mezcla con el bosque (el resto lo pone el bosque)
@@ -1024,8 +1024,8 @@ def entrenar(
     print("  por contenedor: de las fotos de validación de ese contenedor, cuántas acierta\n")
 
     # Se entrega el bosque: con las fotos limpias es el que mejor generaliza en la validación cruzada
-    # repetida (69,3 % de media en 3 particiones de 5 pliegues). La columna «cruza» de la tabla no lleva
-    # aumentos y empata con el perceptrón, así que no sirve para decidir sola.
+    # repetida (74,5 % de media en 3 semillas x 5 pliegues sobre las 301 fotos de fotos/). La columna
+    # «cruza» de la tabla no lleva aumentos y empata con el perceptrón, así que no sirve para decidir sola.
     ganador = next((r for r in resultados if r.nombre == "bosque"), None)
     if ganador is None:
         ganador = max(resultados, key=lambda r: (np.nan_to_num(r.cv, nan=-1.0), np.nan_to_num(r.val, nan=-1.0)))
@@ -1059,7 +1059,7 @@ def entrenar(
         elif peso_cnn > 0:
             print(f"  (no se mezcla: «{ganador.nombre}» no da probabilidades por clase)")
 
-    print("\nQué se puede entregar (medido con validacion/, las mismas 40 fotos):")
+    print("\nQué se puede entregar (medido con validacion/, las mismas fotos de validación):")
     for nombre, valor, _ in opciones:
         print(f"  · {nombre:<22} {_porcentaje(valor).strip() or '—'}")
     # max devuelve el primero si hay empate: gana lo más simple (el bosque). La mezcla solo se lleva el
