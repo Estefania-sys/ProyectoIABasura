@@ -959,7 +959,9 @@ def red_propia(
         aumentar=retocar,
         epocas=epocas,
         semilla=SEMILLA,
-        checkpoint=Path(tempfile.gettempdir()) / "ia-basura-cnn.pt",
+        # El nombre lleva las fotos y las épocas: así un corte se puede reanudar, pero otro entrenamiento con
+        # otras fotos empieza de cero y no hereda pesos del anterior (pasó: reanudó una CNN de 00:52).
+        checkpoint=Path(tempfile.gettempdir()) / f"ia-basura-cnn-{len(fotos)}f-{epocas}e.pt",
         cada_epoca=cada_epoca,
     )
     destino = cnn.exportar(estado.red, raiz / "modelo" / "cnn.onnx")

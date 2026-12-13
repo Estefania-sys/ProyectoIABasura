@@ -6,5 +6,6 @@ __pycache__/
 # Tus fotos se quedan en tu ordenador: no se suben (BDR-098). Las carpetas sí, con su .gitkeep.
 fotos/*/*
 validacion/*/*
+duplicadas/
 !fotos/*/.gitkeep
 !validacion/*/.gitkeep
